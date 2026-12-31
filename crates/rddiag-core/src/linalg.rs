@@ -183,40 +183,86 @@ pub fn solve_wls(
             "need at least {k} observations for WLS fit, got {n}"
         )));
     }
-    if x.len() != n * k || y.len() != n || w.len() != n {
+    if k == 0 || n.checked_mul(k) != Some(x.len()) || y.len() != n || w.len() != n {
         return Err(RddiagError::InvalidInput(
             "dimension mismatch in solve_wls".into(),
         ));
     }
-    let mut xtwx = vec![0.0; k * k];
-    let mut xtwy = vec![0.0; k];
-    for i in 0..n {
-        let wi = w[i];
-        if wi == 0.0 {
-            continue;
-        }
-        let row = &x[i * k..(i + 1) * k];
-        for a in 0..k {
-            let wxa = wi * row[a];
-            xtwy[a] += wxa * y[i];
-            for b in a..k {
-                xtwx[a * k + b] += wxa * row[b];
+    if w.iter().any(|v| !v.is_finite() || *v < 0.0) || x.iter().chain(y).any(|v| !v.is_finite()) {
+        return Err(RddiagError::InvalidInput(
+            "non-finite design or invalid weight".into(),
+        ));
+    }
+    // Column-pivoted Householder QR on sqrt(W) X. Store columns contiguously
+    // and apply each reflector to the response alongside the remaining columns.
+    let roots: Vec<_> = w.iter().map(|v| v.sqrt()).collect();
+    let mut cols: Vec<Vec<_>> = (0..k)
+        .map(|j| (0..n).map(|i| x[i * k + j] * roots[i]).collect())
+        .collect();
+    let mut rhs: Vec<_> = y.iter().zip(&roots).map(|(a, b)| a * b).collect();
+    let mut perm: Vec<_> = (0..k).collect();
+    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let mut tol = 0.0;
+    for j in 0..k {
+        let mut pivot = j;
+        let mut len = 0.0;
+        for (i, col) in cols.iter().enumerate().skip(j) {
+            let size = norm(&col[j..]);
+            if size > len {
+                pivot = i;
+                len = size;
             }
         }
-    }
-    for a in 0..k {
-        for b in 0..a {
-            xtwx[a * k + b] = xtwx[b * k + a];
+        if j == 0 {
+            tol = len * f64::EPSILON * n as f64;
         }
+        if !len.is_finite() || len <= tol {
+            return Err(RddiagError::SingularMatrix(format!(
+                "weighted design has numerical rank {j} of {k}"
+            )));
+        }
+        cols.swap(j, pivot);
+        perm.swap(j, pivot);
+        let (left, right) = cols.split_at_mut(j + 1);
+        let v = &mut left[j][j..];
+        let diag = -len.copysign(v[0]);
+        v[0] -= diag;
+        let den = v[0];
+        for value in v.iter_mut() {
+            *value /= den;
+        }
+        let tau = -den / diag;
+        for col in right.iter_mut().chain(std::iter::once(&mut rhs)) {
+            let tail = &mut col[j..];
+            let factor = tau * v.iter().zip(tail.iter()).map(|(a, b)| a * b).sum::<f64>();
+            for (value, weight) in tail.iter_mut().zip(v.iter()) {
+                *value -= factor * weight;
+            }
+        }
+        v[0] = diag;
     }
-    let inv = invert_matrix(&xtwx, k)?;
+    // Back solve for beta and P R^-1. The sandwich bread is P R^-1 R^-T P^T.
     let mut beta = vec![0.0; k];
-    for a in 0..k {
-        let mut s = 0.0;
-        for b in 0..k {
-            s += inv[a * k + b] * xtwy[b];
+    let mut ri = vec![0.0; k * k];
+    for i in (0..k).rev() {
+        let r = perm[i];
+        let diag = cols[i][i];
+        beta[r] = (rhs[i] - (i + 1..k).map(|j| cols[j][i] * beta[perm[j]]).sum::<f64>()) / diag;
+        for a in i..k {
+            let dot = (i + 1..=a)
+                .map(|j| cols[j][i] * ri[perm[j] * k + a])
+                .sum::<f64>();
+            ri[r * k + a] = (f64::from(i == a) - dot) / diag;
         }
-        beta[a] = s;
+    }
+    let mut inv = vec![0.0; k * k];
+    for i in 0..k {
+        for j in 0..k {
+            inv[i * k + j] = (0..k).map(|a| ri[i * k + a] * ri[j * k + a]).sum();
+        }
+    }
+    if inv.iter().chain(&beta).any(|v| !v.is_finite()) {
+        return Err(RddiagError::SingularMatrix("weighted fit overflow".into()));
     }
     let mut resid = vec![0.0; n];
     for i in 0..n {
@@ -270,6 +316,15 @@ pub fn fit_local_poly_side(
         return Err(RddiagError::InvalidInput(format!(
             "bandwidth h must be positive and finite, got {h}"
         )));
+    }
+    if p > 12
+        || x.len() != y.len()
+        || cluster.is_some_and(|cl| cl.len() != x.len())
+        || indices.iter().any(|&i| i >= x.len())
+    {
+        return Err(RddiagError::InvalidInput(
+            "invalid polynomial order or side dimensions".into(),
+        ));
     }
     let k = p + 1;
     let mut act_idx = Vec::new();
@@ -395,6 +450,11 @@ pub fn select_rd_bandwidth(
     kernel: Kernel,
 ) -> Result<(f64, f64), RddiagError> {
     let n = x.len();
+    if p > 10 || x.len() != y.len() {
+        return Err(RddiagError::InvalidInput(
+            "invalid order or dimensions".into(),
+        ));
+    }
     let mut left_x = Vec::new();
     let mut right_x = Vec::new();
     let mut left_idx = Vec::new();
@@ -450,6 +510,11 @@ pub fn select_rd_bandwidth(
 
 /// Computes local-polynomial RD asymptotic `(var_const, bias_const)` on `[0, 1]` for order `p`.
 pub fn rd_kernel_constants(p: usize, kernel: Kernel) -> Result<(f64, f64), RddiagError> {
+    if p > 10 {
+        return Err(RddiagError::InvalidInput(
+            "polynomial order must be <= 10".into(),
+        ));
+    }
     let k = p + 1;
     let (nodes, weights) = gauss_legendre_01(24);
     let mut gamma = vec![0.0; k * k];
@@ -505,6 +570,16 @@ pub fn estimate_local_poly_rd(
     alpha: f64,
 ) -> Result<LocalPolyRdResult, RddiagError> {
     let n = x.len();
+    if p > 10 || !cutoff.is_finite() || !(alpha > 0.0 && alpha < 1.0) {
+        return Err(RddiagError::InvalidInput(
+            "require finite cutoff, p <= 10 and 0 < alpha < 1".into(),
+        ));
+    }
+    crate::stats::validate_finite("x", x)?;
+    crate::stats::validate_finite("y", y)?;
+    if let Some(t) = t_fuzzy {
+        crate::stats::validate_finite("t_fuzzy", t)?;
+    }
     if y.len() != n {
         return Err(RddiagError::InvalidInput("x and y lengths differ".into()));
     }
@@ -549,57 +624,86 @@ pub fn estimate_local_poly_rd(
     let bw_l = side_bias_weight(x, &left_idx, cutoff, h, p, q, kernel)?;
     let bw_r = side_bias_weight(x, &right_idx, cutoff, h, p, q, kernel)?;
 
-    let (tau_conv, se_conv, tau_rbc, se_rbc) = if let Some(tf) = t_fuzzy {
-        let t_l_p = fit_local_poly_side(x, tf, &left_idx, cutoff, h, p, kernel, cluster)?;
-        let t_r_p = fit_local_poly_side(x, tf, &right_idx, cutoff, h, p, kernel, cluster)?;
-        let t_l_q = fit_local_poly_side(x, tf, &left_idx, cutoff, b, q, kernel, cluster)?;
-        let t_r_q = fit_local_poly_side(x, tf, &right_idx, cutoff, b, q, kernel, cluster)?;
-
-        let rf_conv = y_r_p.intercept - y_l_p.intercept;
-        let fs_conv = t_r_p.intercept - t_l_p.intercept;
-        if fs_conv.abs() < 1e-12 {
-            return Err(RddiagError::SingularMatrix(
-                "fuzzy RD first-stage jump is numerically zero".into(),
-            ));
-        }
-        let tau_c = rf_conv / fs_conv;
-        let se_c = fuzzy_conv_se(&y_l_p, &y_r_p, &t_l_p, &t_r_p, tau_c, fs_conv, cluster);
-
-        // CCT (2014) bias-corrected numerator and denominator using same (h, b)
-        let rf_bc =
-            (y_r_p.intercept - bw_r * y_r_q.beta[q]) - (y_l_p.intercept - bw_l * y_l_q.beta[q]);
-        let fs_bc =
-            (t_r_p.intercept - bw_r * t_r_q.beta[q]) - (t_l_p.intercept - bw_l * t_l_q.beta[q]);
-        if fs_bc.abs() < 1e-12 {
-            return Err(RddiagError::SingularMatrix(
-                "fuzzy RD bias-corrected first-stage jump is numerically zero".into(),
-            ));
-        }
-        let tau_b = rf_bc / fs_bc;
-        let inf_y_l = side_rbc_influence(&y_l_p, &y_l_q, bw_l);
-        let inf_y_r = side_rbc_influence(&y_r_p, &y_r_q, bw_r);
-        let inf_t_l = side_rbc_influence(&t_l_p, &t_l_q, bw_l);
-        let inf_t_r = side_rbc_influence(&t_r_p, &t_r_q, bw_r);
-        let var_l = fuzzy_side_var_from_maps(&inf_y_l, &inf_t_l, tau_b, fs_bc, cluster);
-        let var_r = fuzzy_side_var_from_maps(&inf_y_r, &inf_t_r, tau_b, fs_bc, cluster);
-        (tau_c, se_c, tau_b, (var_l + var_r).max(0.0).sqrt())
+    // Combine both sides before summing by cluster. A single cluster may
+    // contribute to both fits and to both terms of the fuzzy delta method.
+    let treatment = if let Some(tf) = t_fuzzy {
+        Some([
+            fit_local_poly_side(x, tf, &left_idx, cutoff, h, p, kernel, None)?,
+            fit_local_poly_side(x, tf, &right_idx, cutoff, h, p, kernel, None)?,
+            fit_local_poly_side(x, tf, &left_idx, cutoff, b, q, kernel, None)?,
+            fit_local_poly_side(x, tf, &right_idx, cutoff, b, q, kernel, None)?,
+        ])
     } else {
-        let tau_c = y_r_p.intercept - y_l_p.intercept;
-        let se_c = (y_l_p.se_intercept.powi(2) + y_r_p.se_intercept.powi(2)).sqrt();
-        let bias_l = bw_l * y_l_q.beta[q];
-        let bias_r = bw_r * y_r_q.beta[q];
-        let tau_b = (y_r_p.intercept - bias_r) - (y_l_p.intercept - bias_l);
-
-        let inf_l = side_rbc_influence(&y_l_p, &y_l_q, bw_l);
-        let inf_r = side_rbc_influence(&y_r_p, &y_r_q, bw_r);
-        let var_l = variance_from_influence_map(&inf_l, cluster);
-        let var_r = variance_from_influence_map(&inf_r, cluster);
-        let se_b = (var_l + var_r).max(0.0).sqrt();
-        (tau_c, se_c, tau_b, se_b)
+        None
     };
-
-    let z = if se_rbc > 0.0 { tau_rbc / se_rbc } else { 0.0 };
-    let p_val = 2.0 * (1.0 - crate::stats::norm_cdf(z.abs()));
+    let outcome = [y_l_p, y_r_p, y_l_q, y_r_q];
+    let estimate = |corrected: bool| -> Result<(f64, f64), RddiagError> {
+        let jump = |s: &[LocalPolySide; 4]| {
+            let raw = s[1].intercept - s[0].intercept;
+            if corrected {
+                raw + bw_l * s[2].beta[q] - bw_r * s[3].beta[q]
+            } else {
+                raw
+            }
+        };
+        let fs = treatment.as_ref().map_or(1.0, jump);
+        if fs.abs() < 1e-12 {
+            return Err(RddiagError::SingularMatrix(
+                "fuzzy first-stage jump is numerically zero".into(),
+            ));
+        }
+        let tau = jump(&outcome) / fs;
+        let mut scores = vec![0.0; n];
+        let mut active = vec![false; n];
+        for (j, factor) in [-1.0, 1.0, bw_l, -bw_r]
+            .into_iter()
+            .take(if corrected { 4 } else { 2 })
+            .enumerate()
+        {
+            let side = &outcome[j];
+            let scale =
+                factor / fs * (side.n_eff as f64 / (side.n_eff - side.order - 1) as f64).sqrt();
+            for (i, &idx) in side.indices.iter().enumerate() {
+                let value = |s: &LocalPolySide| {
+                    if j < 2 {
+                        s.influence[i]
+                    } else {
+                        s.influence_highest[i]
+                    }
+                };
+                let first = treatment.as_ref().map_or(0.0, |t| value(&t[j]));
+                scores[idx] += scale * (value(side) - tau * first);
+                active[idx] = true;
+            }
+        }
+        let var = if let Some(ids) = cluster {
+            let mut groups = std::collections::BTreeMap::new();
+            for (i, score) in scores.iter().enumerate() {
+                if active[i] {
+                    *groups.entry(ids[i]).or_insert(0.0) += score;
+                }
+            }
+            let g = groups.len() as f64;
+            if g < 2.0 {
+                return Err(RddiagError::InsufficientData(
+                    "need two active clusters".into(),
+                ));
+            }
+            g / (g - 1.0) * groups.values().map(|v| v * v).sum::<f64>()
+        } else {
+            scores.iter().map(|v| v * v).sum::<f64>()
+        };
+        if !tau.is_finite() || !var.is_finite() || var <= 0.0 {
+            return Err(RddiagError::ConvergenceFailure(
+                "non-finite jump or degenerate variance".into(),
+            ));
+        }
+        Ok((tau, var.sqrt()))
+    };
+    let (tau_conv, se_conv) = estimate(false)?;
+    let (tau_rbc, se_rbc) = estimate(true)?;
+    let z = tau_rbc / se_rbc;
+    let p_val = 2.0 * crate::stats::norm_cdf(-z.abs());
     let z_crit = norm_ppf(1.0 - 0.5 * alpha)?;
     Ok(LocalPolyRdResult {
         cutoff,
@@ -612,8 +716,8 @@ pub fn estimate_local_poly_rd(
         p_value_rbc: p_val,
         ci_low_rbc: tau_rbc - z_crit * se_rbc,
         ci_high_rbc: tau_rbc + z_crit * se_rbc,
-        n_eff_left: y_l_p.n_eff,
-        n_eff_right: y_r_p.n_eff,
+        n_eff_left: outcome[0].n_eff,
+        n_eff_right: outcome[1].n_eff,
     })
 }
 
@@ -627,125 +731,23 @@ fn side_bias_weight(
     kernel: Kernel,
 ) -> Result<f64, RddiagError> {
     let k = p + 1;
-    let mut g = vec![0.0; k * k];
-    let mut m_q = vec![0.0; k];
+    let mut design = Vec::new();
+    let mut target = Vec::new();
+    let mut weights = Vec::new();
     for &idx in indices {
         let u = (x[idx] - cutoff) / h;
-        let kw = kernel.eval(u);
-        if kw > 0.0 {
-            let w = kw / h;
-            let mut up = vec![1.0; k + q + 1];
-            for j in 1..up.len() {
-                up[j] = up[j - 1] * u;
+        let w = kernel.eval(u);
+        if w > 0.0 {
+            let mut power = 1.0;
+            for _ in 0..k {
+                design.push(power);
+                power *= u;
             }
-            let dx_q = (x[idx] - cutoff).powi(q as i32);
-            for a in 0..k {
-                m_q[a] += w * up[a] * dx_q;
-                for b in 0..k {
-                    g[a * k + b] += w * up[a + b];
-                }
-            }
+            target.push((x[idx] - cutoff).powi(q as i32));
+            weights.push(w);
         }
     }
-    let g_inv = invert_matrix(&g, k)?;
-    let mut bias_weight = 0.0;
-    for j in 0..k {
-        bias_weight += g_inv[j] * m_q[j];
-    }
-    Ok(bias_weight)
-}
-
-/// Exact CCT (2014) combined side influence map `orig_idx -> psi_bc_i` with HC1 residual scaling.
-fn side_rbc_influence(
-    side_p: &LocalPolySide,
-    side_q: &LocalPolySide,
-    bias_weight: f64,
-) -> HashMap<usize, f64> {
-    let kp = side_p.order + 1;
-    let kq = side_q.order + 1;
-    let scale_p = ((side_p.n_eff as f64) / ((side_p.n_eff - kp) as f64)).sqrt();
-    let scale_q = ((side_q.n_eff as f64) / ((side_q.n_eff - kq) as f64)).sqrt();
-
-    let mut inf_map = HashMap::with_capacity(side_p.n_eff.max(side_q.n_eff));
-    for (i, &orig) in side_p.indices.iter().enumerate() {
-        *inf_map.entry(orig).or_insert(0.0) += scale_p * side_p.influence[i];
-    }
-    for (i, &orig) in side_q.indices.iter().enumerate() {
-        *inf_map.entry(orig).or_insert(0.0) -= bias_weight * scale_q * side_q.influence_highest[i];
-    }
-    inf_map
-}
-
-fn variance_from_influence_map(inf_map: &HashMap<usize, f64>, cluster: Option<&[i64]>) -> f64 {
-    if let Some(cl) = cluster {
-        let mut cs: HashMap<i64, f64> = HashMap::new();
-        for (&orig, &psi) in inf_map {
-            *cs.entry(cl[orig]).or_insert(0.0) += psi;
-        }
-        let g = cs.len();
-        let scale = if g > 1 {
-            (g as f64) / ((g - 1) as f64)
-        } else {
-            1.0
-        };
-        scale * cs.values().map(|&v| v * v).sum::<f64>()
-    } else {
-        inf_map.values().map(|&v| v * v).sum::<f64>()
-    }
-}
-
-fn fuzzy_side_var_from_maps(
-    inf_y: &HashMap<usize, f64>,
-    inf_t: &HashMap<usize, f64>,
-    tau: f64,
-    fs_jump: f64,
-    cluster: Option<&[i64]>,
-) -> f64 {
-    let mut combined: HashMap<usize, f64> = HashMap::with_capacity(inf_y.len().max(inf_t.len()));
-    for (&orig, &py) in inf_y {
-        *combined.entry(orig).or_insert(0.0) += py / fs_jump;
-    }
-    for (&orig, &pt) in inf_t {
-        *combined.entry(orig).or_insert(0.0) -= (tau * pt) / fs_jump;
-    }
-    variance_from_influence_map(&combined, cluster)
-}
-
-fn fuzzy_conv_se(
-    y_l: &LocalPolySide,
-    y_r: &LocalPolySide,
-    t_l: &LocalPolySide,
-    t_r: &LocalPolySide,
-    tau: f64,
-    fs_jump: f64,
-    cluster: Option<&[i64]>,
-) -> f64 {
-    let side_var = |ys: &LocalPolySide, ts: &LocalPolySide| -> f64 {
-        let k = ys.order + 1;
-        let dof_scale = (ys.n_eff as f64) / ((ys.n_eff - k) as f64);
-        let combined: Vec<f64> = ys
-            .influence
-            .iter()
-            .zip(ts.influence.iter())
-            .map(|(&yi, &ti)| (yi - tau * ti) / fs_jump)
-            .collect();
-        if let Some(cl) = cluster {
-            let mut cs: HashMap<i64, f64> = HashMap::new();
-            for (i, &orig) in ys.indices.iter().enumerate() {
-                *cs.entry(cl[orig]).or_insert(0.0) += combined[i];
-            }
-            let g = cs.len();
-            let cl_scale = if g > 1 {
-                (g as f64) / ((g - 1) as f64) * dof_scale
-            } else {
-                dof_scale
-            };
-            cl_scale * cs.values().map(|&v| v * v).sum::<f64>()
-        } else {
-            dof_scale * combined.iter().map(|&v| v * v).sum::<f64>()
-        }
-    };
-    (side_var(y_l, t_l) + side_var(y_r, t_r)).max(0.0).sqrt()
+    Ok(solve_wls(&design, &target, &weights, target.len(), k)?.0[0])
 }
 
 /// Computes `n`-point Gauss-Legendre quadrature nodes and weights on `[0, 1]`.

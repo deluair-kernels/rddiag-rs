@@ -8,7 +8,6 @@ edition = "2021"
 license = "MIT"
 authors = ["Md Deluair Hossen"]
 repository = "https://github.com/deluair/rddiag-rs"
-description = "Regression discontinuity diagnostics, power/sample-size, local-randomization inference, and multi-cutoff/2D boundary RD suite in pure std Rust"
 
 [profile.release]
 opt-level = 3

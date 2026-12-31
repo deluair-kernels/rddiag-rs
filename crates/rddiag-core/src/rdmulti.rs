@@ -96,6 +96,7 @@ pub fn rdmc(
             "rdmc requires at least one cutoff".into(),
         ));
     }
+    validate_finite("cutoffs", &cfg.cutoffs)?;
     let m_cutoffs = cfg.cutoffs.len();
     if let Some(hl) = &cfg.h_list {
         if hl.len() != m_cutoffs {
@@ -164,21 +165,23 @@ pub fn rdmc(
     let mut inv_vars = Vec::with_capacity(m_cutoffs);
     let mut eff_ns = Vec::with_capacity(m_cutoffs);
 
-    for m in 0..m_cutoffs {
+    let mut groups = vec![Vec::new(); m_cutoffs];
+    for (i, &group) in assigned.iter().enumerate() {
+        groups[group].push(i);
+    }
+    for (m, indices) in groups.iter().enumerate() {
         let mut xm = Vec::new();
         let mut ym = Vec::new();
         let mut tm = Vec::new();
         let mut cm = Vec::new();
-        for i in 0..n {
-            if assigned[i] == m {
-                xm.push(x[i]);
-                ym.push(y[i]);
-                if let Some(tf) = t_fuzzy {
-                    tm.push(tf[i]);
-                }
-                if let Some(cl) = cluster {
-                    cm.push(cl[i]);
-                }
+        for &i in indices {
+            xm.push(x[i]);
+            ym.push(y[i]);
+            if let Some(tf) = t_fuzzy {
+                tm.push(tf[i]);
+            }
+            if let Some(cl) = cluster {
+                cm.push(cl[i]);
             }
         }
         let h_m = cfg.h_list.as_ref().map(|v| v[m]);
@@ -263,7 +266,7 @@ pub fn rdmc(
 pub enum DistanceMetric {
     /// Planar Euclidean 2D perpendicular projection distance.
     Euclidean,
-    /// WGS84 / spherical geodesic perpendicular distance in meters (inputs are `(lat_deg, lon_deg)`).
+    /// Spherical geodesic perpendicular distance in meters (inputs are `(lat_deg, lon_deg)`).
     Geodesic,
 }
 
@@ -356,6 +359,16 @@ impl BoundarySpatialIndex {
                     "boundary vertex contains non-finite coordinate".into(),
                 ));
             }
+            if metric == DistanceMetric::Geodesic
+                && (ax.abs() > 90.0
+                    || bx.abs() > 90.0
+                    || (ax + bx).abs() < 1e-12
+                        && ((ay - by).rem_euclid(360.0) - 180.0).abs() < 1e-12)
+            {
+                return Err(RddiagError::InvalidInput(
+                    "invalid latitude or antipodal arc".into(),
+                ));
+            }
             let smin_x = ax.min(bx);
             let smax_x = ax.max(bx);
             let smin_y = ay.min(by);
@@ -438,26 +451,8 @@ impl BoundarySpatialIndex {
                 (d, qx, qy)
             }
             DistanceMetric::Geodesic => {
-                // Local tangent ENU scale at segment midpoint `(lat, lon)` -> exact projection parameter t,
-                // then exact Haversine distance to projected `(lat_q, lon_q)`.
-                let lat0 = 0.5 * (s.ay + s.by); // Wait: convention (s1=lat, s2=lon) vs (x, y)
-                let _ = lat0;
-                // Here x = lat_deg, y = lon_deg (first coordinate latitude, second longitude)
-                let cos_lat = px.to_radians().cos().max(1e-6);
-                let vx = s.bx - s.ax;
-                let vy = (s.by - s.ay) * cos_lat;
-                let wx = px - s.ax;
-                let wy = (py - s.ay) * cos_lat;
-                let len2 = vx * vx + vy * vy;
-                let t = if len2 > 1e-24 {
-                    ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let qx = s.ax + t * (s.bx - s.ax);
-                let qy = s.ay + t * (s.by - s.ay);
-                let d = haversine_meters(px, py, qx, qy);
-                (d, qx, qy)
+                let (qx, qy) = arc_projection((px, py), (s.ax, s.ay), (s.bx, s.by));
+                (haversine_meters(px, py, qx, qy), qx, qy)
             }
         }
     }
@@ -472,6 +467,18 @@ impl BoundarySpatialIndex {
     /// Exact nearest segment lookup returning `(distance, proj_x, proj_y, seg_id)`.
     #[must_use]
     pub fn nearest_projection(&self, px: f64, py: f64) -> (f64, f64, f64, usize) {
+        // Latitude/longitude boxes do not bound great-circle arcs, especially
+        // across the antimeridian. Search arcs without planar pruning.
+        if self.metric == DistanceMetric::Geodesic {
+            let mut best = (f64::INFINITY, 0.0, 0.0, 0);
+            for seg in &self.segments {
+                let (d, x, y) = self.project_onto_segment(px, py, seg);
+                if d < best.0 {
+                    best = (d, x, y, seg.seg_id);
+                }
+            }
+            return best;
+        }
         let gx = (((px - self.min_x) / self.cell_w).floor() as isize)
             .clamp(0, (self.nx - 1) as isize) as usize;
         let gy = (((py - self.min_y) / self.cell_h).floor() as isize)
@@ -590,6 +597,8 @@ pub struct RdMsResult {
     pub pooled_boundary: LocalPolyRdResult,
     /// Estimates at each boundary evaluation point / segment.
     pub by_point: Vec<BoundaryPointEstimate>,
+    /// Evaluation indices and reasons for failed point fits.
+    pub excluded_points: Vec<(usize, String)>,
     /// Heterogeneity Wald Q across boundary evaluation points.
     pub heterogeneity_q: f64,
     /// Degrees of freedom.
@@ -618,6 +627,17 @@ pub fn rdms(
         ));
     }
 
+    if cfg.metric == DistanceMetric::Geodesic && s1.iter().any(|v| v.abs() > 90.0)
+        || cfg.eval_points.iter().any(|&(a, b)| {
+            !a.is_finite()
+                || !b.is_finite()
+                || (cfg.metric == DistanceMetric::Geodesic && a.abs() > 90.0)
+        })
+    {
+        return Err(RddiagError::InvalidInput(
+            "invalid geographic or evaluation coordinates".into(),
+        ));
+    }
     let index = BoundarySpatialIndex::from_polyline(&cfg.boundary, cfg.metric)?;
     let mut signed_distances = Vec::with_capacity(n);
     let mut projections = Vec::with_capacity(n);
@@ -625,6 +645,11 @@ pub fn rdms(
 
     for i in 0..n {
         let (dist, qx, qy, seg) = index.nearest_projection(s1[i], s2[i]);
+        if !treated[i] && dist == 0.0 {
+            return Err(RddiagError::InvalidInput(
+                "control exactly on boundary conflicts with right-inclusive cutoff".into(),
+            ));
+        }
         let signed = if treated[i] { dist } else { -dist };
         signed_distances.push(signed);
         projections.push((qx, qy));
@@ -650,11 +675,20 @@ pub fn rdms(
     } else {
         cfg.boundary
             .windows(2)
-            .map(|w| (0.5 * (w[0].0 + w[1].0), 0.5 * (w[0].1 + w[1].1)))
+            .map(|w| {
+                if cfg.metric == DistanceMetric::Geodesic {
+                    let a = unit(w[0]);
+                    let b = unit(w[1]);
+                    angles([a[0] + b[0], a[1] + b[1], a[2] + b[2]])
+                } else {
+                    (0.5 * (w[0].0 + w[1].0), 0.5 * (w[0].1 + w[1].1))
+                }
+            })
             .collect()
     };
 
     let mut by_point = Vec::new();
+    let mut excluded_points = Vec::new();
     for (pt_idx, &(bx, by)) in eval_pts.iter().enumerate() {
         // Keele & Titiunik (2015) local-to-boundary-point running variable:
         // signed 2D distance to evaluation point `(bx, by)`: `sign(treated_i) * dist(S_i, b_k)`
@@ -663,15 +697,16 @@ pub fn rdms(
             let dk = index.point_dist(s1[i], s2[i], bx, by);
             d_k.push(if treated[i] { dk } else { -dk });
         }
-        if let Ok(rd_k) = estimate_local_poly_rd(
+        match estimate_local_poly_rd(
             &d_k, y, t_fuzzy, 0.0, cfg.p, cfg.h, cfg.b, cfg.kernel, cluster, cfg.alpha,
         ) {
-            by_point.push(BoundaryPointEstimate {
+            Ok(rd_k) => by_point.push(BoundaryPointEstimate {
                 point_index: pt_idx,
                 s1: bx,
                 s2: by,
                 rd: rd_k,
-            });
+            }),
+            Err(e) => excluded_points.push((pt_idx, e.to_string())),
         }
     }
 
@@ -704,8 +739,40 @@ pub fn rdms(
         nearest_segment,
         pooled_boundary,
         by_point,
+        excluded_points,
         heterogeneity_q: het_q,
         heterogeneity_df: het_df,
         heterogeneity_p_value: het_p,
     })
+}
+
+fn unit((lat, lon): (f64, f64)) -> [f64; 3] {
+    let (s, c) = lat.to_radians().sin_cos();
+    let (y, x) = lon.to_radians().sin_cos();
+    [c * x, c * y, s]
+}
+
+fn angles([x, y, z]: [f64; 3]) -> (f64, f64) {
+    (z.atan2(x.hypot(y)).to_degrees(), y.atan2(x).to_degrees())
+}
+
+fn arc_projection(p: (f64, f64), start: (f64, f64), end: (f64, f64)) -> (f64, f64) {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let (a, b, v) = (unit(start), unit(end), unit(p));
+    let normal = cross(a, b);
+    let q = cross(normal, cross(v, normal));
+    if dot(q, q) > 0.0 && dot(cross(a, q), normal) >= 0.0 && dot(cross(q, b), normal) >= 0.0 {
+        angles(q)
+    } else if dot(a, v) >= dot(b, v) {
+        start
+    } else {
+        end
+    }
 }

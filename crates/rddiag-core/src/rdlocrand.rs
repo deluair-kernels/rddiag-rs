@@ -252,44 +252,26 @@ fn eval_stat(y: &[f64], ranks: Option<&[f64]>, treated_mask: &[bool], stat: Rand
             let n1f = n1 as f64;
             w1 - 0.5 * n1f * ((n + 1) as f64)
         }
-        RandStat::KolmogorovSmirnov => {
-            let mut y1 = Vec::with_capacity(n);
-            let mut y0 = Vec::with_capacity(n);
-            for i in 0..n {
-                if treated_mask[i] {
-                    y1.push(y[i]);
-                } else {
-                    y0.push(y[i]);
-                }
-            }
-            y1.sort_by(f64::total_cmp);
-            y0.sort_by(f64::total_cmp);
-            let l1 = y1.len() as f64;
-            let l0 = y0.len() as f64;
-            let mut i1 = 0usize;
-            let mut i0 = 0usize;
-            let mut max_d = 0.0_f64;
-            while i1 < y1.len() || i0 < y0.len() {
-                let next_v = match (y1.get(i1), y0.get(i0)) {
-                    (Some(&a), Some(&b)) => a.min(b),
-                    (Some(&a), None) => a,
-                    (None, Some(&b)) => b,
-                    (None, None) => break,
-                };
-                while i1 < y1.len() && y1[i1] <= next_v {
-                    i1 += 1;
-                }
-                while i0 < y0.len() && y0[i0] <= next_v {
-                    i0 += 1;
-                }
-                let d = ((i1 as f64) / l1 - (i0 as f64) / l0).abs();
-                if d > max_d {
-                    max_d = d;
-                }
-            }
-            max_d
+        RandStat::KolmogorovSmirnov => ks(
+            y,
+            treated_mask,
+            &crate::stats::argsort(y),
+            treated_mask.iter().filter(|&&v| v).count(),
+        ),
+    }
+}
+
+fn ks(y: &[f64], mask: &[bool], order: &[usize], n1: usize) -> f64 {
+    let mut treated = 0;
+    let mut distance = 0.0_f64;
+    for (i, &j) in order.iter().enumerate() {
+        treated += usize::from(mask[j]);
+        if i + 1 == order.len() || y[j] != y[order[i + 1]] {
+            let d = treated as f64 / n1 as f64 - (i + 1 - treated) as f64 / (y.len() - n1) as f64;
+            distance = distance.max(d.abs());
         }
     }
+    distance
 }
 
 /// Counts `C(n, k)` up to `cap`, returning `None` if it exceeds `cap`.
@@ -306,47 +288,45 @@ fn comb_capped(n: usize, k: usize, cap: usize) -> Option<usize> {
     Some(num as usize)
 }
 
-/// Generates all treatment-assignment boolean vectors (`n choose n1`) or `reps` shuffled assignments.
-fn build_permutations(
+// Reuse the assignment mask. Reset the seed at each null for common random numbers.
+fn assignments(
     n: usize,
     n1: usize,
     reps: usize,
     seed: u64,
-    exact_threshold: usize,
-) -> (Vec<Vec<bool>>, bool) {
-    if let Some(total) = comb_capped(n, n1, exact_threshold) {
-        let mut perms = Vec::with_capacity(total);
-        let mut idx: Vec<usize> = (0..n1).collect();
-        loop {
-            let mut mask = vec![false; n];
-            for &pos in &idx {
-                mask[pos] = true;
-            }
-            perms.push(mask);
-            // Next lexicographic combination
-            let mut i = n1;
-            while i > 0 && idx[i - 1] == i - 1 + n - n1 {
-                i -= 1;
-            }
-            if i == 0 {
-                break;
-            }
-            idx[i - 1] += 1;
-            for j in i..n1 {
-                idx[j] = idx[j - 1] + 1;
-            }
+    exact: bool,
+    mut visit: impl FnMut(&[bool]),
+) {
+    let mut mask: Vec<_> = (0..n).map(|i| i < n1).collect();
+    if !exact {
+        let mut rng = Rng::from_seed(seed);
+        for _ in 0..reps {
+            rng.shuffle(&mut mask);
+            visit(&mask);
         }
-        return (perms, true);
+        return;
     }
-
-    let mut rng = Rng::from_seed(seed);
-    let mut base: Vec<bool> = (0..n).map(|i| i < n1).collect();
-    let mut perms = Vec::with_capacity(reps);
-    for _ in 0..reps {
-        rng.shuffle(&mut base);
-        perms.push(base.clone());
+    let mut idx: Vec<_> = (0..n1).collect();
+    loop {
+        visit(&mask);
+        let mut i = n1;
+        while i > 0 && idx[i - 1] == i - 1 + n - n1 {
+            i -= 1;
+        }
+        if i == 0 {
+            break;
+        }
+        for &j in &idx[i - 1..] {
+            mask[j] = false;
+        }
+        idx[i - 1] += 1;
+        for j in i..n1 {
+            idx[j] = idx[j - 1] + 1;
+        }
+        for &j in &idx[i - 1..] {
+            mask[j] = true;
+        }
     }
-    (perms, false)
 }
 
 /// Runs `rdrandinf` Fisher randomization inference (and optional Hodges-Lehmann CI inversion).
@@ -362,6 +342,16 @@ pub fn rdrandinf(
     let n_all = x.len();
     if y.len() != n_all {
         return Err(RddiagError::InvalidInput("x and y lengths differ".into()));
+    }
+    if cfg.p > 10
+        || !(cfg.alpha > 0.0 && cfg.alpha < 1.0)
+        || ![cfg.cutoff, cfg.w_left, cfg.w_right, cfg.tau_null]
+            .iter()
+            .all(|v| v.is_finite())
+    {
+        return Err(RddiagError::InvalidInput(
+            "invalid inference configuration".into(),
+        ));
     }
     if cfg.w_left >= cfg.cutoff || cfg.w_right < cfg.cutoff {
         return Err(RddiagError::InvalidInput(format!(
@@ -475,10 +465,14 @@ pub fn rdrandinf(
         obs_stat_raw
     };
 
-    let (perms, used_exact) =
-        build_permutations(n_w, n_right, cfg.reps, cfg.seed, cfg.exact_threshold);
-    let m_perms = perms.len();
-
+    let exact = comb_capped(n_w, n_right, cfg.exact_threshold);
+    let used_exact = exact.is_some();
+    let m_perms = exact.unwrap_or(cfg.reps);
+    if m_perms == 0 {
+        return Err(RddiagError::InvalidInput(
+            "positive reps required outside exact enumeration".into(),
+        ));
+    }
     let p_value_for_tau0 = |tau0: f64| -> (f64, f64, f64) {
         let y_shift: Vec<f64> = (0..n_w).map(|i| y_adj[i] - tau0 * treat_vec[i]).collect();
         let ranks = (cfg.stat == RandStat::Wilcoxon).then(|| average_ranks(&y_shift));
@@ -487,8 +481,16 @@ pub fn rdrandinf(
         let mut le = 0usize;
         let mut abs_ge = 0usize;
         let abs_obs = t_obs.abs();
-        for mask in &perms {
-            let t_perm = eval_stat(&y_shift, ranks.as_deref(), mask, cfg.stat);
+        let mut order = Vec::new();
+        if cfg.stat == RandStat::KolmogorovSmirnov {
+            order = crate::stats::argsort(&y_shift);
+        }
+        assignments(n_w, n_right, m_perms, cfg.seed, used_exact, |mask| {
+            let t_perm = if order.is_empty() {
+                eval_stat(&y_shift, ranks.as_deref(), mask, cfg.stat)
+            } else {
+                ks(&y_shift, mask, &order, n_right)
+            };
             if t_perm >= t_obs - 1e-13 {
                 ge += 1;
             }
@@ -498,9 +500,10 @@ pub fn rdrandinf(
             if t_perm.abs() >= abs_obs - 1e-13 {
                 abs_ge += 1;
             }
-        }
-        let mf = m_perms as f64;
-        ((abs_ge as f64) / mf, (ge as f64) / mf, (le as f64) / mf)
+        });
+        let add = f64::from(!used_exact);
+        let prob = |count: usize| (count as f64 + add) / (m_perms as f64 + add);
+        (prob(abs_ge), prob(ge), prob(le))
     };
 
     let (p_two, p_greater, p_less) = p_value_for_tau0(cfg.tau_null);
@@ -514,19 +517,20 @@ pub fn rdrandinf(
             let v0 = variance(&y0) / (y0.len() as f64);
             let se = (v1 + v0).sqrt();
             if se > 1e-15 {
-                let df = (n_w - 2) as f64;
+                let df = (v1 + v0).powi(2)
+                    / (v1 * v1 / (n_right - 1) as f64 + v0 * v0 / (n_left - 1) as f64);
                 t_two_sided_pval(obs_stat_null / se, df)
             } else {
-                1.0
+                f64::from(obs_stat_null == 0.0)
             }
         }
         RandStat::Wilcoxon => {
             let n1f = n_right as f64;
             let n0f = n_left as f64;
             let nf = n_w as f64;
-            let sd_w = (n1f * n0f * (nf + 1.0) / 12.0).sqrt();
+            let sd_w = (n1f * n0f * variance(&average_ranks(&y_null)) / nf).sqrt();
             if sd_w > 1e-15 {
-                2.0 * (1.0 - norm_cdf((obs_stat_null / sd_w).abs()))
+                2.0 * norm_cdf(-(obs_stat_null / sd_w).abs())
             } else {
                 1.0
             }
@@ -544,7 +548,11 @@ pub fn rdrandinf(
                     sum -= term;
                 }
             }
-            (2.0 * sum).clamp(0.0, 1.0)
+            if z < 0.1 {
+                1.0
+            } else {
+                (2.0 * sum).clamp(0.0, 1.0)
+            }
         }
     };
 
@@ -554,7 +562,7 @@ pub fn rdrandinf(
         let mut y0: Vec<f64> = (0..n_w).filter(|&i| !d_win[i]).map(|i| y_adj[i]).collect();
         let sd_pool = (variance(&y1).max(1e-8) + variance(&y0).max(1e-8)).sqrt();
         let se_approx = sd_pool / ((n_left.min(n_right) as f64).sqrt()).max(1.0);
-        let z_init = norm_ppf(1.0 - 0.5 * cfg.alpha).unwrap_or(1.96);
+        let z_init = norm_ppf(1.0 - 0.5 * cfg.alpha)?;
         let step = (z_init * se_approx * 2.5).max(sd_pool * 0.25);
 
         let hl = if cfg.stat == RandStat::Wilcoxon && t_win.is_empty() {
@@ -579,7 +587,7 @@ pub fn rdrandinf(
         };
 
         // Check if Fisher test can ever reject at level `alpha`
-        let min_achievable_p = 1.0 / (m_perms as f64);
+        let min_achievable_p = 1.0 / (m_perms as f64 + f64::from(!used_exact));
         if min_achievable_p >= cfg.alpha {
             (Some(hl), None, None)
         } else {
@@ -739,7 +747,9 @@ fn hotelling_t2_test(covs_win: &[Vec<f64>], d_win: &[bool]) -> Result<(f64, f64)
     let n1 = d_win.iter().filter(|&&b| b).count();
     let n0 = n - n1;
     if m == 0 || n <= m + 2 || n0 < 2 || n1 < 2 {
-        return Ok((0.0, 1.0));
+        return Err(RddiagError::InsufficientData(
+            "insufficient degrees of freedom for Hotelling test".into(),
+        ));
     }
 
     let mut diff = vec![0.0; m];
@@ -777,16 +787,7 @@ fn hotelling_t2_test(covs_win: &[Vec<f64>], d_win: &[bool]) -> Result<(f64, f64)
             s_pool[b * m + a] = s_pool[a * m + b];
         }
     }
-    // Small ridge only if covariates are collinear inside small window
-    let inv = match invert_matrix(&s_pool, m) {
-        Ok(v) => v,
-        Err(_) => {
-            for a in 0..m {
-                s_pool[a * m + a] += 1e-8;
-            }
-            invert_matrix(&s_pool, m)?
-        }
-    };
+    let inv = invert_matrix(&s_pool, m)?;
     let mut quad = 0.0;
     for a in 0..m {
         for b in 0..m {
@@ -808,6 +809,15 @@ pub fn rdwinselect(
     cfg: &RdWinSelectConfig,
 ) -> Result<RdWinSelectResult, RddiagError> {
     validate_finite("x", x)?;
+    if !cfg.cutoff.is_finite()
+        || !(cfg.level > 0.0 && cfg.level < 1.0)
+        || cfg.windows.iter().any(|w| !w.is_finite() || *w <= 0.0)
+        || (cfg.windows.is_empty() && (cfg.obs_min < 2 || cfg.obs_step == 0))
+    {
+        return Err(RddiagError::InvalidInput(
+            "invalid window parameters".into(),
+        ));
+    }
     if covs.is_empty() {
         return Err(RddiagError::InvalidInput(
             "rdwinselect requires at least one covariate column".into(),
@@ -826,6 +836,7 @@ pub fn rdwinselect(
     let candidate_ws: Vec<f64> = if !cfg.windows.is_empty() {
         let mut ws = cfg.windows.clone();
         ws.sort_by(f64::total_cmp);
+        ws.dedup();
         ws
     } else {
         let mut dl: Vec<f64> = x
@@ -845,9 +856,11 @@ pub fn rdwinselect(
                 "fewer than obs_min observations on one side of cutoff".into(),
             ));
         }
-        let mut ws = Vec::with_capacity(cfg.n_windows);
+        let mut ws = Vec::with_capacity(cfg.n_windows.min(n));
         for step in 0..cfg.n_windows {
-            let k = cfg.obs_min + step * cfg.obs_step;
+            let k = cfg
+                .obs_min
+                .saturating_add(step.saturating_mul(cfg.obs_step));
             if k > dl.len() || k > dr.len() {
                 break;
             }
@@ -900,21 +913,22 @@ pub fn rdwinselect(
         let mut min_cov = 0usize;
 
         if cfg.reps > 0 {
-            let mut perms = Vec::with_capacity(cfg.reps);
-            let mut base: Vec<bool> = (0..n_w).map(|i| i < nr).collect();
+            let mut base: Vec<_> = (0..n_w).map(|i| i < nr).collect();
+            let obs: Vec<_> = covs_win
+                .iter()
+                .map(|col| eval_stat(col, None, &d_win, RandStat::DiffMeans).abs())
+                .collect();
+            let mut cnt = vec![1usize; obs.len()];
             for _ in 0..cfg.reps {
                 rng.shuffle(&mut base);
-                perms.push(base.clone());
-            }
-            for (j, col) in covs_win.iter().enumerate() {
-                let obs = eval_stat(col, None, &d_win, RandStat::DiffMeans).abs();
-                let mut cnt = 0usize;
-                for mask in &perms {
-                    if eval_stat(col, None, mask, RandStat::DiffMeans).abs() >= obs - 1e-13 {
-                        cnt += 1;
-                    }
+                for (j, col) in covs_win.iter().enumerate() {
+                    cnt[j] += usize::from(
+                        eval_stat(col, None, &base, RandStat::DiffMeans).abs() >= obs[j] - 1e-13,
+                    );
                 }
-                let pj = (cnt as f64) / (cfg.reps as f64);
+            }
+            for (j, &hits) in cnt.iter().enumerate() {
+                let pj = hits as f64 / (cfg.reps as f64 + 1.0);
                 if pj < min_p {
                     min_p = pj;
                     min_cov = j;
@@ -928,9 +942,13 @@ pub fn rdwinselect(
                 let se =
                     (variance(&c1) / (c1.len() as f64) + variance(&c0) / (c0.len() as f64)).sqrt();
                 let pj = if se > 1e-15 {
-                    t_two_sided_pval(diff / se, (n_w - 2) as f64)
+                    let v1 = variance(&c1) / nr as f64;
+                    let v0 = variance(&c0) / nl as f64;
+                    let df =
+                        (v1 + v0).powi(2) / (v1 * v1 / (nr - 1) as f64 + v0 * v0 / (nl - 1) as f64);
+                    t_two_sided_pval(diff / se, df)
                 } else {
-                    1.0
+                    f64::from(diff == 0.0)
                 };
                 if pj < min_p {
                     min_p = pj;
@@ -957,6 +975,11 @@ pub fn rdwinselect(
     }
 
     // Select largest contiguous nested window starting from index 0 where min_p_value >= level
+    if rows[0].min_p_value < cfg.level {
+        return Err(RddiagError::InsufficientData(
+            "first eligible window fails balance, no window selected".into(),
+        ));
+    }
     let mut sel_idx = 0usize;
     for (idx, row) in rows.iter().enumerate() {
         if row.min_p_value >= cfg.level {
@@ -1069,7 +1092,7 @@ fn fnch_moments(n: usize, k: usize, m: usize, gamma: f64) -> (f64, f64) {
     (e1 / z, e2 / z)
 }
 
-/// Computes exact Rosenbaum (2002, Theorem 4.2) upper and lower p-value bounds for `T = sum D_i q_i`
+/// Computes normal-approximation Rosenbaum upper and lower p-value bounds for `T = sum D_i q_i`
 /// across sorted scores `q` under sensitivity parameter `Gamma >= 1.0`.
 fn rosenbaum_bounds_for_scores(q_sorted: &[f64], t_obs: f64, m: usize, gamma: f64) -> (f64, f64) {
     let n = q_sorted.len();
@@ -1122,7 +1145,7 @@ fn rosenbaum_bounds_for_scores(q_sorted: &[f64], t_obs: f64, m: usize, gamma: f6
     if (gamma - 1.0).abs() < 1e-12 {
         let (mu, sd) = eval_k(1, 1.0);
         let z = ((t_obs - mu) / sd).abs();
-        let p = 2.0 * (1.0 - norm_cdf(z));
+        let p = 2.0 * norm_cdf(-z);
         return (p, p);
     }
 
@@ -1139,8 +1162,8 @@ fn rosenbaum_bounds_for_scores(q_sorted: &[f64], t_obs: f64, m: usize, gamma: f6
         let (mu_lo, sd_lo) = eval_k(k, 1.0 / gamma);
         let (p_hi, p_lo) = if positive_dir {
             (
-                1.0 - norm_cdf((t_obs - mu_hi) / sd_hi),
-                1.0 - norm_cdf((t_obs - mu_lo) / sd_lo),
+                norm_cdf((mu_hi - t_obs) / sd_hi),
+                norm_cdf((mu_lo - t_obs) / sd_lo),
             )
         } else {
             (

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic synthetic dataset generator for rddiag-rs parity and scale benchmarks."""
+"""Deterministic synthetic dataset generator for rddiag-rs numerical regression checks."""
 
 from __future__ import annotations
 
@@ -158,8 +158,3 @@ def generate_parity_suite(n: int = 2400, seed: int = 20261231) -> dict:
             "b": 0.60,
         },
     }
-
-
-def generate_scale_suite(n: int = 20000, seed: int = 20261230) -> dict:
-    """Generates a deterministic large-N suite for runtime and RSS benchmarking."""
-    return generate_parity_suite(n=n, seed=seed)

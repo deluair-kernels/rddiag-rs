@@ -78,7 +78,7 @@ impl JsonValue {
     /// Extracts a `usize` from a non-negative integer number.
     pub fn as_usize(&self) -> Result<usize, RddiagError> {
         let v = self.as_f64()?;
-        if v < 0.0 || (v - v.round()).abs() > 1e-9 {
+        if v < 0.0 || v.fract() != 0.0 || v >= usize::MAX as f64 || v >= 2.0_f64.powi(53) {
             return Err(RddiagError::ParseError(format!(
                 "expected non-negative integer, got {v}"
             )));
@@ -132,7 +132,12 @@ impl JsonValue {
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
             let v = item.as_f64()?;
-            out.push(v.round() as i64);
+            if v.fract() != 0.0 || v.abs() >= 2.0_f64.powi(53) {
+                return Err(RddiagError::ParseError(
+                    "expected exactly representable integer identifier".into(),
+                ));
+            }
+            out.push(v as i64);
         }
         Ok(out)
     }

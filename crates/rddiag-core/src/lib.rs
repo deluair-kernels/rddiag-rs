@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! Pure `std` Rust library implementing the full `rdpackages` Regression Discontinuity
-//! diagnostics ecosystem:
+//! Pure `std` Rust library implementing selected `rdpackages` Regression Discontinuity
+//! diagnostics:
 //!
 //! - [`rddensity`]: Cattaneo, Jansson & Ma (2020) boundary-adaptive local-polynomial density
 //!   manipulation test + binomial local randomization check + McCrary (2008) binned local-linear test.
@@ -10,13 +10,15 @@
 //!   minimum sample-size solver (`rdsampsi`) for sharp and fuzzy RD designs.
 //! - [`rdlocrand`]: Exact Fisher permutation randomization inference (`rdrandinf`), automated
 //!   nested covariate-balance window selection (`rdwinselect` with Hotelling `T^2`), and
-//!   exact Rosenbaum sensitivity bounds (`rdsensitivity`).
+//!   approximate Rosenbaum sensitivity bounds (`rdsensitivity`).
 //! - [`rdmulti`]: Multi-cutoff RD (`rdmc`) with pooled & heterogeneity tests, and 2D
 //!   geographic/multi-score boundary RD (`rdms`) with Euclidean/geodesic spatial indexing.
 
 pub mod error;
+pub mod input;
 pub mod json;
 pub mod linalg;
+pub mod linear;
 pub mod rddensity;
 pub mod rdlocrand;
 pub mod rdmulti;

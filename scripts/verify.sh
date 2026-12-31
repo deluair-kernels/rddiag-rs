@@ -15,7 +15,7 @@ fi
 
 echo "[2/5] Running zero-leakage scan..."
 python3 - <<'PY'
-import pathlib, re, sys
+import pathlib, re, sys, subprocess
 
 root = pathlib.Path(".")
 u_prefix = "/" + "".join(["U", "s", "e", "r", "s", "/"])
@@ -30,12 +30,19 @@ local_names = [
 ]
 email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
-skip_dirs = {"target", ".git", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache"}
 violations = []
-
-for path in root.rglob("*"):
-    if any(part in skip_dirs for part in path.parts):
-        continue
+tracked=subprocess.check_output(["git","ls-files","-z"]).decode().split("\0")
+junk={".status",".prompt.txt",".runner.sh",".run.log",".events.jsonl",".last.md"}
+for name in filter(None,tracked):
+    p=pathlib.Path(name)
+    if p.name in junk or p.suffix in {".DONE",".log",".dta"} or {"target","__pycache__"}.intersection(p.parts):
+        violations.append(f"tracked runner or build artifact {name}")
+    if p.exists() and p.stat().st_size>3_000_000:
+        violations.append(f"oversized file {name}")
+for name in [*junk,"check.DONE","target/check","__pycache__/check","check.log","check.dta"]:
+    subprocess.run(["git","check-ignore","--no-index","-q",name],check=True)
+paths=subprocess.check_output(["git","ls-files","--cached","--others","--exclude-standard","-z"]).decode()
+for path in map(pathlib.Path,filter(None,paths.split("\0"))):
     if not path.is_file():
         continue
     try:
@@ -60,7 +67,7 @@ python3 - <<'PY'
 import pathlib, sys
 
 for crate_src in ["crates/rddiag-core/src", "crates/rddiag-cli/src"]:
-    for path in pathlib.Path(crate_src).glob("*.rs"):
+    for path in pathlib.Path(crate_src).rglob("*.rs"):
         text = path.read_text(encoding="utf-8")
         for forbidden in [".unwrap(", ".expect(", "panic!(", "todo!(", "unimplemented!("]:
             if forbidden in text:
@@ -83,38 +90,17 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
 
-echo "[4/5] Running Ruff lints and idempotent parity check (--check)..."
+cargo build --workspace --release --bins --examples
+echo "[4/5] Checking benchmark scripts..."
 uvx ruff check --no-cache benchmarks/
-uv run --with numpy,scipy benchmarks/run_benchmarks.py --check
+clang -Wall -Wextra -Werror -fsyntax-only benchmarks/kernel.c
 
-echo "[5/5] Verifying benchmarks/results.json and README.md consistency..."
-python3 - <<'PY'
-import json, math, pathlib
-
-data = json.loads(pathlib.Path("benchmarks/results.json").read_text(encoding="utf-8"))
-rust_ms = data["engines"]["rust_m5"]["median_ms"]
-rust_rss = data["engines"]["rust_m5"]["peak_rss_mib"]
-py_ms = data["engines"]["python_m5"]["median_ms"]
-py_rss = data["engines"]["python_m5"]["peak_rss_mib"]
-speedup = data["speedups"]["rust_vs_python"]
-max_abs = data["parity"]["max_abs_diff"]
-max_rel = data["parity"]["max_rel_diff"]
-
-assert math.isfinite(rust_ms) and rust_ms > 0.0
-assert math.isfinite(py_ms) and py_ms > 0.0
-assert max_abs <= 1e-10, f"max_abs_diff too large: {max_abs}"
-assert max_rel <= 1e-10, f"max_rel_diff too large: {max_rel}"
-
-readme = pathlib.Path("README.md").read_text(encoding="utf-8")
-for expected in [
-    f"{rust_ms:.3f}",
-    f"{rust_rss:.3f}",
-    f"{py_ms:.3f}",
-    f"{py_rss:.3f}",
-    f"{speedup:.2f}x",
-    f"{max_abs:.3e}",
-]:
-    assert expected in readme, f"README.md missing synced benchmark value '{expected}'"
-
-print("All 5 verification gates PASSED (idempotent).")
-PY
+echo "[5/5] Checking numerical parity, real-data results and timing tables..."
+if [[ -n "${RDDIAG_PYTHON:-}" ]]; then
+  "$RDDIAG_PYTHON" benchmarks/run_benchmarks.py --check
+else
+  uv run --with numpy,scipy benchmarks/run_benchmarks.py --check
+fi
+git diff --check
+git diff --cached --check
+echo "All 5 local verification gates passed."

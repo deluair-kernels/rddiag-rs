@@ -127,7 +127,7 @@ pub fn gaussian_two_sided_power(delta: f64, se: f64, z_crit: f64) -> f64 {
         return if delta.abs() > 0.0 { 1.0 } else { 0.0 };
     }
     let mu = delta / se;
-    let p_upper = 1.0 - norm_cdf(z_crit - mu);
+    let p_upper = norm_cdf(mu - z_crit);
     let p_lower = norm_cdf(-z_crit - mu);
     (p_upper + p_lower).clamp(0.0, 1.0)
 }
@@ -138,7 +138,7 @@ fn type_s_and_m(tau: f64, se: f64, z_crit: f64) -> (f64, f64) {
         return (0.5, f64::INFINITY);
     }
     let mu = tau.abs() / se;
-    let p_right = 1.0 - norm_cdf(z_crit - mu);
+    let p_right = norm_cdf(mu - z_crit);
     let p_wrong = norm_cdf(-z_crit - mu);
     let total_rej = p_right + p_wrong;
     if total_rej < 1e-15 {
@@ -158,7 +158,11 @@ pub fn solve_mde(se: f64, alpha: f64, target_power: f64) -> Result<f64, RddiagEr
     if se <= 0.0 || !se.is_finite() {
         return Err(RddiagError::InvalidInput("se must be positive".into()));
     }
-    if !(0.0..1.0).contains(&alpha) || !(0.0..1.0).contains(&target_power) {
+    if alpha == 0.0
+        || target_power == 0.0
+        || !(0.0..1.0).contains(&alpha)
+        || !(0.0..1.0).contains(&target_power)
+    {
         return Err(RddiagError::InvalidInput(
             "alpha and target_power must lie in (0, 1)".into(),
         ));
@@ -196,7 +200,14 @@ pub fn rdpower(
     cluster: Option<&[i64]>,
     cfg: &RdPowerConfig,
 ) -> Result<RdPowerResult, RddiagError> {
-    if !(0.0..1.0).contains(&cfg.alpha) || !(0.0..1.0).contains(&cfg.target_power) {
+    if cfg.alpha == 0.0
+        || cfg.target_power == 0.0
+        || cfg.p > 10
+        || !cfg.tau.is_finite()
+        || !cfg.tau_null.is_finite()
+        || !(0.0..1.0).contains(&cfg.alpha)
+        || !(0.0..1.0).contains(&cfg.target_power)
+    {
         return Err(RddiagError::InvalidInput(
             "alpha and target_power must be in (0, 1)".into(),
         ));
@@ -224,6 +235,15 @@ pub fn rdpower(
         (fit.se_rbc, fit.se_conv, b, Some(fit))
     };
 
+    if !se_conv.is_finite()
+        || se_conv <= 0.0
+        || !bias.is_finite()
+        || cfg.tau_grid.iter().any(|v| !v.is_finite())
+    {
+        return Err(RddiagError::InvalidInput(
+            "invalid se_conv, bias or effect grid".into(),
+        ));
+    }
     let z_crit = norm_ppf(1.0 - 0.5 * cfg.alpha)?;
     let delta_rbc = cfg.tau - cfg.tau_null;
     let delta_conv = cfg.tau - cfg.tau_null + bias;
@@ -364,8 +384,14 @@ pub fn rdsampsi(
     cluster: Option<&[i64]>,
     cfg: &RdSampsiConfig,
 ) -> Result<RdSampsiResult, RddiagError> {
-    if !(0.0..1.0).contains(&cfg.alpha)
+    if cfg.alpha == 0.0
+        || cfg.target_power == 0.0
+        || cfg.p > 10
+        || !cfg.tau.is_finite()
+        || !cfg.tau_null.is_finite()
+        || !(0.0..1.0).contains(&cfg.alpha)
         || !(0.0..1.0).contains(&cfg.target_power)
+        || cfg.treated_share == 0.0
         || !(0.0..1.0).contains(&cfg.treated_share)
     {
         return Err(RddiagError::InvalidInput(
@@ -378,12 +404,17 @@ pub fn rdsampsi(
             "target |tau - tau_null| must be strictly positive for sample-size calculation".into(),
         ));
     }
-    if !(0.0..1.0).contains(&cfg.icc) || cfg.cluster_size < 1.0 {
+    if !(0.0..1.0).contains(&cfg.icc) || !cfg.cluster_size.is_finite() || cfg.cluster_size < 1.0 {
         return Err(RddiagError::InvalidInput(
             "icc must be in [0, 1) and cluster_size >= 1".into(),
         ));
     }
 
+    if cfg.n_ref.is_some() != cfg.se_ref.is_some() {
+        return Err(RddiagError::InvalidInput(
+            "n_ref and se_ref must be supplied together".into(),
+        ));
+    }
     let (n_ref, se_ref, default_share) = match (cfg.n_ref, cfg.se_ref) {
         (Some(nr), Some(sr)) => {
             if nr < 2 || sr <= 0.0 || !sr.is_finite() {
@@ -431,44 +462,35 @@ pub fn rdsampsi(
         gaussian_two_sided_power(delta, se, z_crit)
     };
 
-    // Bracket and bisect continuous N
-    let mut lo = 2.0_f64;
-    let mut hi = (n_ref as f64).max(16.0);
-    while power_for_n(hi) < cfg.target_power {
-        hi *= 2.0;
-        if hi > 1e12 {
-            return Err(RddiagError::ConvergenceFailure(
-                "required sample size exceeds 1e12".into(),
-            ));
-        }
+    if se_ref <= 0.0 || !se_for_n(4.0).is_finite() {
+        return Err(RddiagError::InvalidInput(
+            "zero or non-finite reference uncertainty".into(),
+        ));
     }
-    for _ in 0..90 {
-        let mid = 0.5 * (lo + hi);
-        if power_for_n(mid) < cfg.target_power {
-            lo = mid;
+    // Search integers directly, including the lower endpoint.
+    let mut lo = 4usize;
+    let mut hi = 4usize;
+    while power_for_n(hi as f64) < cfg.target_power {
+        hi = hi
+            .checked_mul(2)
+            .filter(|&n| n as f64 <= 2.0_f64.powi(53))
+            .ok_or_else(|| {
+                RddiagError::ConvergenceFailure(
+                    "sample size exceeds exactly representable range".into(),
+                )
+            })?;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if power_for_n(mid as f64) < cfg.target_power {
+            lo = mid + 1;
         } else {
             hi = mid;
         }
     }
-
-    let mut n_star = hi.ceil() as usize;
-    n_star = n_star.max(4);
-    while n_star > 4 && power_for_n((n_star - 1) as f64) >= cfg.target_power {
-        n_star -= 1;
-    }
-    while power_for_n(n_star as f64) < cfg.target_power {
-        n_star += 1;
-    }
-
-    let share = if cfg.n_ref.is_some() {
-        cfg.treated_share
-    } else {
-        default_share
-    };
-    let n_right = ((n_star as f64) * share).round().max(1.0) as usize;
-    let n_left = n_star.saturating_sub(n_right).max(1);
-    let n_total = n_left + n_right;
-
+    let n_total = hi;
+    let n_right = (((n_total as f64) * default_share).round() as usize).clamp(1, n_total - 1);
+    let n_left = n_total - n_right;
     let se_at_n = se_for_n(n_total as f64);
     let achieved_power = power_for_n(n_total as f64);
 

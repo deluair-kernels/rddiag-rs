@@ -1,39 +1,22 @@
 #!/usr/bin/env python3
-"""Parity and scale benchmark runner for rddiag-rs.
-
-Compares the compiled release `rddiag` binary against an independent Python
-(NumPy + SciPy) reference implementation across all 4 ecosystem families:
-  1. rddensity (CJM 2020) + McCrary (2008)
-  2. rdpower & rdsampsi (CTvB 2019)
-  3. rdlocrand (rdrandinf, rdwinselect with Hotelling T^2, rdsensitivity Rosenbaum bounds)
-  4. rdmulti (rdmc, rdms with 2D boundary projection)
-
-Supports `--check` (run all checks without modifying `benchmarks/results.json`)
-and `--out <path>` (write receipt to an explicit file).
-"""
-
+"""Local regression parity, real-data validation and timing receipt checks."""
 from __future__ import annotations
 
 import argparse
 import itertools
 import json
 import math
-import re
 import statistics
 import subprocess
-import sys
 import tempfile
-import time
-from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
-from generate_data import generate_parity_suite, generate_scale_suite
+from generate_data import generate_parity_suite
 from scipy.optimize import brentq
 from scipy.special import gammaln
-from scipy.stats import chi2, norm, rankdata
+from scipy.stats import chi2, norm, rankdata, ttest_ind
 from scipy.stats import f as f_dist
-from scipy.stats import t as t_dist
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = REPO_ROOT / "target" / "release" / "rddiag"
@@ -84,7 +67,7 @@ def py_ref_rddensity(cfg: dict) -> dict:
     psi_d -= np.mean(psi_d)
     se_diff = float(np.sqrt(np.sum(psi_d**2) / (n * (n - 1))))
     t_stat = diff_q / se_diff
-    p_val = float(2.0 * (1.0 - norm.cdf(abs(t_stat))))
+    p_val = float(2.0 * (norm.sf(abs(t_stat))))
     return {
         "f_left": fl_p,
         "f_right": fr_p,
@@ -109,7 +92,7 @@ def py_ref_mccrary(cfg: dict) -> dict:
 
     xl = x[x < c]
     xr = x[x >= c]
-    jl = np.minimum(np.floor((c - xl) / b).astype(np.int64), nl - 1)
+    jl = np.minimum(np.ceil((c - xl) / b).astype(np.int64)-1, nl - 1)
     jr = np.minimum(np.floor((xr - c) / b).astype(np.int64), nr - 1)
     cl = np.bincount(jl, minlength=nl) / (n * b)
     cr = np.bincount(jr, minlength=nr) / (n * b)
@@ -129,7 +112,7 @@ def py_ref_mccrary(cfg: dict) -> dict:
     theta = math.log(fr) - math.log(fl)
     se = math.sqrt((24.0 / (5.0 * n * h)) * (1.0 / fl + 1.0 / fr))
     z_stat = theta / se
-    p_val = float(2.0 * (1.0 - norm.cdf(abs(z_stat))))
+    p_val = float(2.0 * (norm.sf(abs(z_stat))))
     return {"f_left": fl, "f_right": fr, "theta": theta, "se": se, "z_stat": z_stat, "p_value": p_val}
 
 
@@ -145,7 +128,7 @@ def py_ref_rdpower(cfg: dict) -> dict:
 
     def gpow(delta: float, se: float) -> float:
         mu = delta / se
-        return float((1.0 - norm.cdf(z_crit - mu)) + norm.cdf(-z_crit - mu))
+        return float((norm.sf(z_crit - mu)) + norm.cdf(-z_crit - mu))
 
     pow_rbc = gpow(tau - tau_null, se_rbc)
     pow_conv = gpow(tau - tau_null + bias, se_conv)
@@ -167,7 +150,7 @@ def py_ref_rdsampsi(cfg: dict) -> dict:
     def pow_n(nv: float) -> float:
         se = se_ref * math.sqrt(deff) * ((n_ref / nv) ** exp_half)
         mu = delta / se
-        return float((1.0 - norm.cdf(z_crit - mu)) + norm.cdf(-z_crit - mu))
+        return float((norm.sf(z_crit - mu)) + norm.cdf(-z_crit - mu))
 
     n_cont = float(brentq(lambda nv: pow_n(nv) - tp, 2.0, 1e9))
     n_star = max(4, math.ceil(n_cont))
@@ -204,8 +187,7 @@ def py_ref_rdwinselect(cfg: dict) -> dict:
         t2_p = float(f_dist.sf(f_stat, m, nw - m - 1))
         min_p = 1.0
         for j in range(m):
-            se_j = math.sqrt(np.var(z1[j], ddof=1) / n1 + np.var(z0[j], ddof=1) / n0)
-            pj = float(2.0 * t_dist.sf(abs(diff[j] / se_j), nw - 2))
+            pj = float(ttest_ind(z1[j], z0[j], equal_var=False).pvalue)
             min_p = min(min_p, pj)
         rows.append({"w": w, "min_p_value": min_p, "hotelling_t2": t2, "hotelling_p": t2_p})
     sel_idx = 0
@@ -272,7 +254,7 @@ def py_ref_rdsensitivity(cfg: dict) -> dict:
         for gamma in cfg["gammas"]:
             if abs(gamma - 1.0) < 1e-12:
                 mu, sd = eval_k(1, 1.0)
-                p = float(2.0 * (1.0 - norm.cdf(abs((t_obs - mu) / sd))))
+                p = float(2.0 * (norm.sf(abs((t_obs - mu) / sd))))
                 rows.append({"p_lower": p, "p_upper": p})
             else:
                 mu_base, _ = eval_k(1, 1.0)
@@ -282,8 +264,8 @@ def py_ref_rdsensitivity(cfg: dict) -> dict:
                     mh, sh = eval_k(k, gamma)
                     ml, sl = eval_k(k, 1.0 / gamma)
                     if pos:
-                        ph = float(1.0 - norm.cdf((t_obs - mh) / sh))
-                        pl = float(1.0 - norm.cdf((t_obs - ml) / sl))
+                        ph = float(norm.sf((t_obs - mh) / sh))
+                        pl = float(norm.sf((t_obs - ml) / sl))
                     else:
                         ph = float(norm.cdf((t_obs - ml) / sl))
                         pl = float(norm.cdf((t_obs - mh) / sh))
@@ -328,7 +310,7 @@ def py_ref_rdrandinf(cfg: dict) -> dict:
 
     p_two = p_val_tau0(0.0)
     sd_w = math.sqrt(n1 * n0 * (nw + 1) / 12.0)
-    p_asymp = float(2.0 * (1.0 - norm.cdf(abs(obs_stat / sd_w))))
+    p_asymp = float(2.0 * (norm.sf(abs(obs_stat / sd_w))))
 
     y1 = np.sort(yw[dw])
     y0 = np.sort(yw[~dw])
@@ -432,7 +414,7 @@ def _py_local_poly_rd(
         return float(np.sum(psi**2))
 
     se_rbc = math.sqrt(side_rbc_var(lp, lq, bwl) + side_rbc_var(rp, rq, bwr))
-    p_val_rbc = float(2.0 * (1.0 - norm.cdf(abs(tau_rbc / se_rbc))))
+    p_val_rbc = float(2.0 * (norm.sf(abs(tau_rbc / se_rbc))))
     z_crit = float(norm.ppf(1.0 - 0.5 * alpha))
     return {
         "tau_conv": tau_conv,
@@ -520,30 +502,6 @@ def py_ref_suite(payload: dict, include_exact_randinf: bool = True) -> dict:
     return out
 
 
-def _measure_cmd(cmd: list[str], runs: int = 5) -> tuple[float, float, bytes]:
-    use_time_l = sys.platform == "darwin" and Path("/usr/bin/time").exists()
-    subprocess.run(cmd, capture_output=True, check=True)
-    times_ms: list[float] = []
-    rss_mibs: list[float] = []
-    last_stdout = b""
-    for _ in range(runs):
-        full_cmd = ["/usr/bin/time", "-l", *cmd] if use_time_l else cmd
-        t0 = time.perf_counter()
-        proc = subprocess.run(full_cmd, capture_output=True, check=True)
-        times_ms.append((time.perf_counter() - t0) * 1000.0)
-        last_stdout = proc.stdout
-        if use_time_l:
-            stderr_txt = proc.stderr.decode("utf-8", errors="replace")
-            m = re.search(r"(\d+)\s+maximum resident set size", stderr_txt)
-            if m:
-                rss_mibs.append(int(m.group(1)) / (1024.0 * 1024.0))
-    return (
-        float(statistics.median(times_ms)),
-        float(statistics.median(rss_mibs)) if rss_mibs else 0.0,
-        last_stdout,
-    )
-
-
 def verify_parity(rust_out: dict, py_out: dict) -> dict[str, float]:
     pairs: list[tuple[str, float, float]] = []
 
@@ -557,19 +515,19 @@ def verify_parity(rust_out: dict, py_out: dict) -> dict[str, float]:
     pairs.append(("rdsampsi.achieved_power", rust_out["rdsampsi"]["achieved_power"], py_out["rdsampsi"]["achieved_power"]))
 
     pairs.append(("rdwinselect.selected_w", rust_out["rdwinselect"]["selected_w"], py_out["rdwinselect"]["selected_w"]))
-    for i, (rr, pr) in enumerate(zip(rust_out["rdwinselect"]["rows"], py_out["rdwinselect"]["rows"])):
+    for i, (rr, pr) in enumerate(zip(rust_out["rdwinselect"]["rows"], py_out["rdwinselect"]["rows"],strict=True)):
         pairs.append((f"rdwinselect.row{i}.hotelling_t2", rr["hotelling_t2"], pr["hotelling_t2"]))
         pairs.append((f"rdwinselect.row{i}.hotelling_p", rr["hotelling_p"], pr["hotelling_p"]))
         pairs.append((f"rdwinselect.row{i}.min_p_value", rr["min_p_value"], pr["min_p_value"]))
 
-    for i, (rr, pr) in enumerate(zip(rust_out["rdsensitivity"]["rows"], py_out["rdsensitivity"]["rows"])):
+    for i, (rr, pr) in enumerate(zip(rust_out["rdsensitivity"]["rows"], py_out["rdsensitivity"]["rows"],strict=True)):
         pairs.append((f"rdsensitivity.row{i}.p_lower", rr["p_lower"], pr["p_lower"]))
         pairs.append((f"rdsensitivity.row{i}.p_upper", rr["p_upper"], pr["p_upper"]))
 
     for k in ["obs_stat", "p_value_two_sided", "p_value_asymp", "hl_estimate", "ci_low", "ci_high"]:
         pairs.append((f"rdrandinf.{k}", rust_out["rdrandinf"][k], py_out["rdrandinf"][k]))
 
-    for i, (rc, pc) in enumerate(zip(rust_out["rdmc"]["by_cutoff"], py_out["rdmc"]["by_cutoff"])):
+    for i, (rc, pc) in enumerate(zip(rust_out["rdmc"]["by_cutoff"], py_out["rdmc"]["by_cutoff"],strict=True)):
         for k in ["tau_conv", "se_conv", "tau_rbc", "se_rbc", "p_value_rbc", "ci_low_rbc", "ci_high_rbc"]:
             pairs.append((f"rdmc.c{i}.{k}", rc["rd"][k], pc[k]))
     for k in ["tau_ivw", "se_ivw", "heterogeneity_q", "heterogeneity_p_value"]:
@@ -577,7 +535,7 @@ def verify_parity(rust_out: dict, py_out: dict) -> dict[str, float]:
 
     for k in ["tau_conv", "se_conv", "tau_rbc", "se_rbc", "p_value_rbc", "ci_low_rbc", "ci_high_rbc"]:
         pairs.append((f"rdms.pooled.{k}", rust_out["rdms"]["pooled_boundary"][k], py_out["rdms"]["pooled"][k]))
-    for i, (rp, pp) in enumerate(zip(rust_out["rdms"]["by_point"], py_out["rdms"]["by_point"])):
+    for i, (rp, pp) in enumerate(zip(rust_out["rdms"]["by_point"], py_out["rdms"]["by_point"],strict=True)):
         for k in ["tau_conv", "se_conv", "tau_rbc", "se_rbc", "p_value_rbc", "ci_low_rbc", "ci_high_rbc"]:
             pairs.append((f"rdms.pt{i}.{k}", rp["rd"][k], pp[k]))
     sd_diff = float(np.max(np.abs(np.asarray(rust_out["rdms"]["signed_distances"]) - py_out["rdms"]["signed_distances"])))
@@ -587,6 +545,7 @@ def verify_parity(rust_out: dict, py_out: dict) -> dict[str, float]:
     max_rel = 0.0
     worst_name = ""
     for name, a, b in pairs:
+        assert math.isfinite(a) and math.isfinite(b), name
         ad = abs(a - b)
         rd = ad / max(abs(b), 1e-15)
         if ad > max_abs:
@@ -597,22 +556,317 @@ def verify_parity(rust_out: dict, py_out: dict) -> dict[str, float]:
     if max_abs > 1e-10:
         raise RuntimeError(f"Parity tolerance violated on {worst_name}: max_abs={max_abs} > 1e-10")
 
+    if max_rel > 1e-10:
+        raise RuntimeError(f"Relative tolerance violated: max_rel={max_rel}")
     return {"max_abs_diff": max_abs, "max_rel_diff": max_rel}
 
 
+def senate():
+    path = REPO_ROOT / "data/senate.csv"
+    data = np.genfromtxt(path, delimiter=",", names=True)
+    assert len(data) == 1390 and len(data.dtype.names) == 5
+    x = data["margin"]
+    y = data["vote"]
+    complete = np.isfinite(y)
+    assert complete.sum() == 1297
+    active = complete & (np.abs(x) < 15)
+    u = x[active] / 15
+    d = u >= 0
+    w = np.sqrt(1 - np.abs(u))
+    design = np.column_stack((np.ones(len(u)), d, u, d * u)) * w[:, None]
+    inverse = np.linalg.pinv(design)
+    coef = inverse @ (y[active] * w)
+    res = y[active] * w - design @ coef
+    hat = design @ inverse
+    scores = inverse[1] * res
+    n = len(u)
+    ses = {
+        "hc0": np.linalg.norm(scores),
+        "hc1": np.linalg.norm(scores) * math.sqrt(n / (n - 4)),
+    }
+    for power in (1, 2):
+        ses[f"hc{power + 1}"] = np.linalg.norm(
+            scores / (1 - np.diag(hat)) ** (power / 2)
+        )
+    ids = data["year"][active]
+    groups = np.unique(ids)
+    g = len(groups)
+    ss = np.zeros(3)
+    for group in groups:
+        mask = ids == group
+        values, vectors = np.linalg.eigh(np.eye(mask.sum()) - hat[np.ix_(mask, mask)])
+        for i in range(3):
+            adjusted = vectors @ ((vectors.T @ res[mask]) / values ** (i / 2))
+            ss[i] += (inverse[1, mask] @ adjusted) ** 2
+    ss *= np.array([g / (g - 1) * (n - 1) / (n - 4), 1, (g - 1) / g])
+    ses.update({f"crv{i + 1}": math.sqrt(v) for i, v in enumerate(ss)})
+    ordered = np.zeros(complete.sum())
+    ordered[active[complete]] = scores
+    ses["hac"] = math.sqrt(
+        ordered @ ordered
+        + 2 * sum((1 - i / 4) * (ordered[i:] @ ordered[:-i]) for i in range(1, 4))
+    )
+
+    def invoke(command, **options):
+        return json.loads(
+            subprocess.check_output(
+                [
+                    RUST_BIN,
+                    command,
+                    "-i",
+                    path,
+                    "--options",
+                    json.dumps(dict(x="margin", **options)),
+                ]
+            )
+        )
+
+    estimates = {}
+    for method, se in ses.items():
+        extra = (
+            {"cluster": "year"}
+            if method.startswith("crv")
+            else {"lags": 3}
+            if method == "hac"
+            else {}
+        )
+        fit = invoke("linear", y="vote", h=15, vce=method, **extra)
+        assert (fit["n_left"], fit["n_right"], fit["dropped"]) == (
+            (~d).sum(),
+            d.sum(),
+            (~complete).sum(),
+        )
+        assert abs(fit["jump"] - coef[1]) < 1e-10
+        assert abs(fit["se"] - se) < 1e-10, (method, fit["se"], se)
+        estimates[method] = fit["se"]
+    boot = invoke("linear", y="vote", h=15, vce="bootstrap", reps=999, seed=1)
+    assert boot == invoke("linear", y="vote", h=15, vce="bootstrap", reps=999, seed=1)
+    assert boot["se"] > 0
+    density = invoke("rddensity", h_left=15, h_right=15, vce="loo")
+
+    # Compare the suffix update with literal leave-one-out EDF refits.
+    def density_jump(values, restricted):
+        cdf = np.searchsorted(np.sort(values), values, side="right") / len(values)
+        mask = np.abs(values) < 15
+        score = values[mask]
+        weights = np.sqrt(1 - np.abs(score) / 15)
+        right = score >= 0
+        if restricted:
+            matrix = np.column_stack(
+                (
+                    np.ones(len(score)),
+                    score * (~right),
+                    score * right,
+                    score**2,
+                    score**3,
+                )
+            )
+            beta = np.linalg.lstsq(
+                matrix * weights[:, None], cdf[mask] * weights, rcond=None
+            )[0]
+            return beta[2] - beta[1]
+
+        def slope(side):
+            return np.polynomial.polynomial.polyfit(
+                score[side], cdf[mask][side], 3, w=weights[side]
+            )[1]
+
+        return slope(right) - slope(~right)
+
+    for restricted in (False, True):
+        actual = (
+            invoke(
+                "rddensity", h_left=15, h_right=15, vce="loo", fit_select="restricted"
+            )
+            if restricted
+            else density
+        )
+        assert abs(density_jump(x, restricted) - actual["diff_q"]) < 1e-10
+        deleted = np.array(
+            [density_jump(np.delete(x, i), restricted) for i in range(len(x))]
+        )
+        assert abs(deleted.std() * np.sqrt(len(x) - 1) - actual["se_diff_q"]) < 1e-10
+    mc = invoke("mccrary", binwidth=1, bandwidth=15)
+    mc_ref = py_ref_mccrary({"x": x, "cutoff": 0, "binwidth": 1, "bandwidth": 15})
+    for key in mc_ref:
+        assert abs(mc[key] - mc_ref[key]) < 1e-10, key
+    ri = invoke("rdrandinf", y="vote", w_left=-0.25, w_right=0.25, compute_ci=False)
+    from scipy.stats import permutation_test
+
+    left = y[complete & (x < 0) & (x >= -0.25)]
+    right = y[complete & (x >= 0) & (x <= 0.25)]
+    ref = permutation_test(
+        (right, left),
+        lambda a, b: abs(a.mean() - b.mean()),
+        alternative="greater",
+        n_resamples=np.inf,
+    )
+    assert ri["used_exact"] and ri["permutations_used"] == math.comb(
+        len(left) + len(right), len(left)
+    )
+    assert abs(ref.pvalue - ri["p_value_two_sided"]) < 1e-10
+    assert abs(right.mean() - left.mean() - ri["obs_stat"]) < 1e-10
+    power = invoke("rdpower", y="vote", h=15, b=15, tau=5)
+    sample = invoke("rdsampsi", y="vote", h=15, b=15, tau=5)
+    assert sample["n_ref"] == n and sample["se_ref"] == power["se_rbc"]
+    assert sample["n_left"] + sample["n_right"] == sample["n_total"]
+
+    def probability(size, delta):
+        mu = delta / (sample["se_ref"] * math.sqrt(n / size))
+        z = norm.isf(0.025)
+        return norm.sf(z - mu) + norm.sf(z + mu)
+
+    assert abs(probability(n, 5) - power["power_rbc"]) < 1e-10
+    assert abs(probability(n, power["mde_rbc"]) - 0.8) < 1e-10
+    required = sample["n_total"]
+    assert probability(required - 1, 5) < 0.8 <= probability(required, 5)
+    assert abs(probability(required, 5) - sample["achieved_power"]) < 1e-10
+    return {
+        "power": power,
+        "sample_size": sample,
+        "jump": fit["jump"],
+        "se": estimates,
+        "bootstrap": boot["se"],
+        "left": fit["n_left"],
+        "right": fit["n_right"],
+        "density": density,
+        "mc": mc,
+        "randomization": ri,
+    }
+
+
+def tables(receipt):
+    findings = receipt["senate"]
+    rows = [
+        "| Senate diagnostic | Left / right | Estimate | SE | Two-sided p |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    jump = findings["jump"]
+    se = findings["se"]["hc0"]
+    rows.append(
+        f"| Vote jump, percentage points | {findings['left']} / {findings['right']} | {jump:.6f} | {se:.6f} | {2 * norm.sf(abs(jump / se)):.6g} |"
+    )
+    dens = findings["density"]
+    mc = findings["mc"]
+    ri = findings["randomization"]
+    rows.append(
+        f"| Cubic density difference per margin point | {dens['n_eff_left']} / {dens['n_eff_right']} | {dens['diff_q']:.6f} | {dens['se_diff_q']:.6f} | {dens['p_value']:.6g} |"
+    )
+    rows.append(
+        f"| McCrary log density ratio | {mc['n_bins_left']} / {mc['n_bins_right']} bins overall | {mc['theta']:.6f} | {mc['se']:.6f} | {mc['p_value']:.6g} |"
+    )
+    rows.append(
+        f"| Fisher mean difference, percentage points | {ri['n_left']} / {ri['n_right']} | {ri['obs_stat']:.6f} | n/a | {ri['p_value_two_sided']:.6g} |"
+    )
+    timing = [
+        "| Engine | Compute ms | Wall ms | Compute / Rust | Absolute jump error | Absolute SE error |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for name, engine in receipt["engines"].items():
+        errors = engine["abs_diff"]
+        timing.append(
+            f"| {name} | {engine['compute_ms']:.6f} | {engine['wall_ms']:.3f} | {engine['ratio']:.2f}× | {errors['jump']:.3e} | {errors['hc0']:.3e} |"
+        )
+    return "\n".join(rows), "\n".join(timing)
+
+
+def check_receipt():
+    from measure import digest, pairs
+
+    receipt = json.loads(RESULTS_PATH.read_text())
+    assert 0 <= receipt["fixture_parity"]["max_abs_diff"] <= 1e-10
+    assert 0 <= receipt["fixture_parity"]["max_rel_diff"] <= 1e-10
+    manifest = (REPO_ROOT / "data/MANIFEST.md").read_text()
+    for name in ("senate.csv", "ff49.csv.gz"):
+        checksum = digest(REPO_ROOT / "data" / name)
+        assert receipt["data"][name] == checksum and checksum in manifest
+    engines = receipt["engines"]
+    assert set(engines) == {
+        "Rust",
+        "Clang",
+        "NumPy",
+        "R",
+        "Stata regress",
+        "Stata rdrobust",
+    }
+    ref = engines["Rust"]["runs"][0]
+    for engine in engines.values():
+        runs = engine["runs"]
+        assert len(runs) >= 7
+        for key in ("compute_ms", "wall_ms"):
+            assert all(math.isfinite(r[key]) and r[key] > 0 for r in runs)
+            assert statistics.median(r[key] for r in runs) == engine[key]
+        assert engine["ratio"] == engine["compute_ms"] / engines["Rust"]["compute_ms"]
+        assert all(
+            r["active"] == ref["active"] and r["compute_ms"] <= r["wall_ms"]
+            for r in runs
+        )
+        for key in ("jump", "hc0"):
+            errors = [abs(r[key] - ref[key]) for r in runs]
+            assert (
+                all(v <= 1e-10 for v in errors)
+                and max(errors) == engine["abs_diff"][key]
+            )
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "pairs.csv"
+        assert pairs(path) == receipt["workload"]
+        raw = subprocess.check_output(
+            [RUST_BIN.parent / "examples/kernel", path, str(receipt["workload"]["h"])],
+            text=True,
+        )
+        _, jump, se, n = map(float, raw.split())
+        assert (
+            n == ref["active"]
+            and abs(jump - ref["jump"]) < 1e-10
+            and abs(se - ref["hc0"]) < 1e-10
+        )
+
+    def compare(a, b):
+        if isinstance(a, dict):
+            assert a.keys() == b.keys()
+            for key, value in a.items():
+                compare(value, b[key])
+        elif isinstance(a, list):
+            for x, y in zip(a, b, strict=True):
+                compare(x, y)
+        elif isinstance(a, float):
+            assert abs(a - b) < 1e-10, (a, b)
+        else:
+            assert a == b
+
+    compare(senate(), receipt["senate"])
+    for table in tables(receipt):
+        assert table in (REPO_ROOT / "README.md").read_text()
+    print("Empirical results, checksums, timings, parity and README agree.")
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Parity and scale benchmarks for rddiag-rs")
-    parser.add_argument("--check", action="store_true", help="Verify parity and timing without modifying results.json")
-    parser.add_argument("--out", type=Path, default=None, help="Write output JSON to custom path")
-    args = parser.parse_args()
+    parser = argparse.ArgumentParser(
+        description="Parity and scale benchmarks for rddiag-rs"
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify parity and timing without modifying results.json",
+    )
+    parser.parse_args()
 
-    if not RUST_BIN.exists():
-        subprocess.run(["cargo", "build", "--release", "-p", "rddiag-cli"], cwd=REPO_ROOT, check=True)
+    if not RUST_BIN.exists() or not (RUST_BIN.parent / "examples/kernel").exists():
+        subprocess.run(
+            ["cargo", "build", "--release", "--bins", "--examples"],
+            cwd=REPO_ROOT,
+            check=True,
+        )
 
+    print("Nine-command numerical fixture", fixture_parity())
+    check_receipt()
+
+
+def fixture_parity():
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
 
-        # 1. Parity suite (N=2,400 across all 9 subcommands)
+        # Parity suite (N=2,400 across all 9 subcommands)
         parity_payload = generate_parity_suite(2400, seed=20261231)
         parity_in = tmp / "parity_in.json"
         parity_in.write_text(json.dumps(parity_payload), encoding="utf-8")
@@ -632,60 +886,7 @@ def main() -> None:
         assert ri["ci_low"] is not None and ri["ci_high"] is not None
         assert ri["ci_low"] <= ri["hl_estimate"] <= ri["ci_high"]
 
-        # 2. Scale suite (N=20,000 full multi-module suite)
-        scale_n = 20000
-        scale_payload = generate_scale_suite(scale_n, seed=20261230)
-        scale_in = tmp / "scale_in.json"
-        scale_in.write_text(json.dumps(scale_payload), encoding="utf-8")
-
-        rust_ms, rust_rss, _ = _measure_cmd([str(RUST_BIN), "suite", "--input", str(scale_in)], runs=5)
-
-        py_script = tmp / "py_scale.py"
-        py_script.write_text(
-            f"""
-import json, sys
-sys.path.insert(0, {str(REPO_ROOT / "benchmarks")!r})
-from run_benchmarks import py_ref_suite
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    payload = json.load(fh)
-res = py_ref_suite(payload, include_exact_randinf=False)
-print(len(res))
-""",
-            encoding="utf-8",
-        )
-        py_ms, py_rss, _ = _measure_cmd([sys.executable, str(py_script), str(scale_in)], runs=5)
-
-        receipt = {
-            "repo": "rddiag-rs",
-            "crate": "rddiag",
-            "domain": "econometrics",
-            "measured_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "primary_host": "m5",
-            "engines": {
-                "rust_m5": {
-                    "median_ms": round(rust_ms, 3),
-                    "scale_ms_median": round(rust_ms, 3),
-                    "peak_rss_mib": round(rust_rss, 3),
-                    "n_obs": scale_n,
-                },
-                "python_m5": {
-                    "median_ms": round(py_ms, 3),
-                    "scale_ms_median": round(py_ms, 3),
-                    "peak_rss_mib": round(py_rss, 3),
-                    "n_obs": scale_n,
-                },
-            },
-            "speedups": {
-                "rust_vs_python": round(py_ms / rust_ms, 2) if rust_ms > 0 else 0.0,
-            },
-            "parity": parity_metrics,
-        }
-
-        if args.out is not None:
-            args.out.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        elif not args.check:
-            RESULTS_PATH.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(receipt, indent=2))
+        return parity_metrics
 
 
 if __name__ == "__main__":

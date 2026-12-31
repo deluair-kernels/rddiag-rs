@@ -176,7 +176,7 @@ fn sharp_and_fuzzy_rbc_se_match_exact_cct_influence_sandwich() {
         same_bw.se_rbc
     );
 
-    // Clustered Sharp h==b identity check
+    // Clustered sharp fit with groups spanning both sides of the cutoff
     let cl_same = estimate_local_poly_rd(
         &x,
         &y,
@@ -190,35 +190,31 @@ fn sharp_and_fuzzy_rbc_se_match_exact_cct_influence_sandwich() {
         0.05,
     )
     .expect("clustered sharp h==b");
-    let ql_c = fit_local_poly_side(
-        &x,
-        &y,
-        &left_idx,
-        0.0,
-        b,
-        2,
-        Kernel::Triangular,
-        Some(&cluster),
-    )
-    .expect("ql_c");
-    let qr_c = fit_local_poly_side(
-        &x,
-        &y,
-        &right_idx,
-        0.0,
-        b,
-        2,
-        Kernel::Triangular,
-        Some(&cluster),
-    )
-    .expect("qr_c");
-    let exp_cl_se_q = (ql_c.se_intercept.powi(2) + qr_c.se_intercept.powi(2)).sqrt();
+    // For h == b, the residual vector of a quadratic fit to x^2
+    // is zero. Its linear intercept gives the bias projection multiplier.
+    let squared: Vec<_> = x.iter().map(|v| v * v).collect();
+    let mut sums = std::collections::BTreeMap::new();
+    for (side, quadratic, sign) in [(&left_idx, &ql, -1.0), (&right_idx, &qr, 1.0)] {
+        let linear =
+            fit_local_poly_side(&x, &y, side, 0.0, b, 1, Kernel::Triangular, None).expect("linear");
+        let bias = fit_local_poly_side(&x, &squared, side, 0.0, b, 1, Kernel::Triangular, None)
+            .expect("projection")
+            .intercept;
+        let count = linear.n_eff as f64;
+        for (j, &i) in linear.indices.iter().enumerate() {
+            let score = (count / (count - 2.0)).sqrt() * linear.influence[j]
+                - bias * (count / (count - 3.0)).sqrt() * quadratic.influence_highest[j];
+            *sums.entry(cluster[i]).or_insert(0.0) += sign * score;
+        }
+    }
+    let groups = sums.len() as f64;
+    let exp_cl_se_q = (groups / (groups - 1.0) * sums.values().map(|v| v * v).sum::<f64>()).sqrt();
     assert!(
-        (cl_same.se_rbc - exp_cl_se_q).abs() < 3e-3,
+        (cl_same.se_rbc - exp_cl_se_q).abs() < 1e-11,
         "clustered se_rbc={} vs expected={exp_cl_se_q}",
         cl_same.se_rbc
     );
-    // Exact clustered CCT sandwich verification (h != b) against direct cluster-summed influence
+    // Unequal bandwidths should also yield finite, positive uncertainty.
     let cl_diff = estimate_local_poly_rd(
         &x,
         &y,

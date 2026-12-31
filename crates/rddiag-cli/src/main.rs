@@ -41,6 +41,7 @@ fn run() -> Result<(), RddiagError> {
     }
     let cmd = args[1].as_str();
     let mut input_path: Option<String> = None;
+    let mut options = None;
     let mut pretty = false;
     let mut i = 2usize;
     while i < args.len() {
@@ -53,6 +54,12 @@ fn run() -> Result<(), RddiagError> {
                     ));
                 }
                 input_path = Some(args[i].clone());
+            }
+            "--options" => {
+                i += 1;
+                options = Some(JsonValue::parse(args.get(i).ok_or_else(|| {
+                    RddiagError::InvalidInput("missing --options object".into())
+                })?)?);
             }
             "--pretty" => {
                 pretty = true;
@@ -77,8 +84,32 @@ fn run() -> Result<(), RddiagError> {
         Some(path) => fs::read_to_string(path)?,
     };
 
-    let req = JsonValue::parse(&raw)?;
-    let out = match cmd {
+    let mut req = if let Some(opts) = options {
+        if cmd == "suite" {
+            return Err(RddiagError::InvalidInput(
+                "suite needs a JSON object per command".into(),
+            ));
+        }
+        rddiag_core::input::csv_request(&raw, opts)?
+    } else {
+        let mut parsed = JsonValue::parse(&raw)?;
+        if cmd == "suite" {
+            if let JsonValue::Object(ref mut entries) = parsed {
+                for value in entries.values_mut() {
+                    if matches!(value, JsonValue::Object(_)) {
+                        rddiag_core::input::complete_cases(value)?;
+                    }
+                }
+            }
+        } else {
+            rddiag_core::input::complete_cases(&mut parsed)?;
+        }
+        parsed
+    };
+    let mut out = match cmd {
+        "linear" => run_linear(&req)?,
+        "sensitivity-grid" => sensitivity_grid(&req)?,
+
         "rddensity" => rddensity_to_json(&run_rddensity(&req)?),
         "mccrary" => mccrary_to_json(&run_mccrary(&req)?),
         "rdpower" => rdpower_to_json(&run_rdpower(&req)?),
@@ -96,6 +127,11 @@ fn run() -> Result<(), RddiagError> {
         }
     };
 
+    if let (JsonValue::Object(input), JsonValue::Object(output)) = (&mut req, &mut out) {
+        if let Some(n) = input.remove("dropped") {
+            output.insert("dropped".into(), n);
+        }
+    }
     if pretty {
         print!("{}", out.to_json_pretty());
     } else {
@@ -106,9 +142,9 @@ fn run() -> Result<(), RddiagError> {
 
 fn print_usage() {
     println!(
-        "rddiag — Regression Discontinuity diagnostics, power, local randomization, and multi-cutoff suite\n\
-         Usage: rddiag <subcommand> --input <path|-> [--pretty]\n\
-         Subcommands: rddensity | mccrary | rdpower | rdsampsi | rdrandinf | rdwinselect | rdsensitivity | rdmc | rdms | suite"
+        "rddiag, Regression Discontinuity diagnostics, power, local randomization, and multi-cutoff suite\n\
+         Usage: rddiag <subcommand> --input <path|-> [--options <CSV mapping JSON>] [--pretty]\n\
+         Subcommands: linear | sensitivity-grid | rddensity | mccrary | rdpower | rdsampsi | rdrandinf | rdwinselect | rdsensitivity | rdmc | rdms | suite"
     );
 }
 
@@ -459,7 +495,7 @@ fn run_rdms(v: &JsonValue) -> Result<RdMsResult, RddiagError> {
     for item in tr_arr {
         match item {
             JsonValue::Bool(b) => treated.push(*b),
-            JsonValue::Number(n) => treated.push(*n != 0.0),
+            JsonValue::Number(n) if *n == 0.0 || *n == 1.0 => treated.push(*n != 0.0),
             other => {
                 return Err(RddiagError::ParseError(format!(
                     "expected bool or 0/1 in treated, got {other:?}"
@@ -512,7 +548,7 @@ fn run_rdms(v: &JsonValue) -> Result<RdMsResult, RddiagError> {
 }
 
 fn run_suite(v: &JsonValue) -> Result<JsonValue, RddiagError> {
-    let mut map = BTreeMap::new();
+    let mut map = BTreeMap::<String, JsonValue>::new();
     if let Some(sub) = v.get("rddensity") {
         map.insert("rddensity".into(), rddensity_to_json(&run_rddensity(sub)?));
     }
@@ -545,6 +581,13 @@ fn run_suite(v: &JsonValue) -> Result<JsonValue, RddiagError> {
     }
     if let Some(sub) = v.get("rdms") {
         map.insert("rdms".into(), rdms_to_json(&run_rdms(sub)?));
+    }
+    for (name, value) in &mut map {
+        if let (Some(n), JsonValue::Object(output)) =
+            (v.get(name).and_then(|sub| sub.get("dropped")), value)
+        {
+            output.insert("dropped".into(), n.clone());
+        }
     }
     Ok(JsonValue::Object(map))
 }
@@ -837,6 +880,20 @@ fn rdms_to_json(r: &RdMsResult) -> JsonValue {
         "pooled_boundary".into(),
         local_poly_to_json(&r.pooled_boundary),
     );
+    m.insert(
+        "excluded_points".into(),
+        JsonValue::Array(
+            r.excluded_points
+                .iter()
+                .map(|(i, reason)| {
+                    JsonValue::Object(BTreeMap::from([
+                        ("point_index".into(), JsonValue::Number(*i as f64)),
+                        ("reason".into(), JsonValue::String(reason.clone())),
+                    ]))
+                })
+                .collect(),
+        ),
+    );
     let pts = r
         .by_point
         .iter()
@@ -884,4 +941,81 @@ fn rdms_to_json(r: &RdMsResult) -> JsonValue {
         ),
     );
     JsonValue::Object(m)
+}
+
+fn run_linear(v: &JsonValue) -> Result<JsonValue, RddiagError> {
+    use rddiag_core::linear::{linear_inference, Variance};
+    let h = v
+        .opt_f64("h")?
+        .ok_or_else(|| RddiagError::InvalidInput("linear requires h".into()))?;
+    let cutoff = v.opt_f64("cutoff")?.unwrap_or(0.0);
+    let cluster = opt_i64_vec(v, "cluster")?;
+    let method = v
+        .opt_str("vce")?
+        .unwrap_or(if cluster.is_some() { "crv1" } else { "hc0" });
+    let vce = match method {
+        "hc0" => Variance::Hc0,
+        "hc1" => Variance::Hc1,
+        "hc2" => Variance::Hc2,
+        "hc3" => Variance::Hc3,
+        "crv1" => Variance::Crv1,
+        "crv2" => Variance::Crv2,
+        "crv3" => Variance::Crv3,
+        "hac" => Variance::Hac(
+            v.opt_usize("lags")?
+                .ok_or_else(|| RddiagError::InvalidInput("hac requires lags".into()))?,
+        ),
+        "bootstrap" => Variance::Bootstrap {
+            reps: v.opt_usize("reps")?.unwrap_or(999),
+            seed: v.opt_usize("seed")?.unwrap_or(1) as u64,
+        },
+        _ => return Err(RddiagError::InvalidInput(format!("unknown vce {method}"))),
+    };
+    let fit = linear_inference(
+        &v.field_f64_vec("x")?,
+        &v.field_f64_vec("y")?,
+        cutoff,
+        h,
+        vce,
+        cluster.as_deref(),
+    )?;
+    Ok(JsonValue::Object(BTreeMap::from([
+        ("jump".into(), JsonValue::Number(fit.jump)),
+        ("se".into(), JsonValue::Number(fit.se)),
+        ("n_left".into(), JsonValue::Number(fit.counts[0] as f64)),
+        ("n_right".into(), JsonValue::Number(fit.counts[1] as f64)),
+        ("vce".into(), JsonValue::String(method.into())),
+    ])))
+}
+
+fn sensitivity_grid(v: &JsonValue) -> Result<JsonValue, RddiagError> {
+    let windows = v.field_f64_vec("windows")?;
+    let effects = v.field_f64_vec("tau_grid")?;
+    let cutoff = v.opt_f64("cutoff")?.unwrap_or(0.0);
+    if windows.is_empty() || effects.is_empty() {
+        return Err(RddiagError::InvalidInput("empty sensitivity grid".into()));
+    }
+    let JsonValue::Object(mut config) = v.clone() else {
+        return Err(RddiagError::InvalidInput("expected object".into()));
+    };
+    config.insert("compute_ci".into(), JsonValue::Bool(false));
+    let mut rows = Vec::new();
+    for w in windows {
+        config.insert("w_left".into(), JsonValue::Number(cutoff - w));
+        config.insert("w_right".into(), JsonValue::Number(cutoff + w));
+        for &tau in &effects {
+            config.insert("tau_null".into(), JsonValue::Number(tau));
+            let result = run_rdrandinf(&JsonValue::Object(config.clone()))?;
+            rows.push(JsonValue::Object(BTreeMap::from([
+                ("window".into(), JsonValue::Number(w)),
+                ("tau".into(), JsonValue::Number(tau)),
+                ("p".into(), JsonValue::Number(result.p_value_two_sided)),
+                ("exact".into(), JsonValue::Bool(result.used_exact)),
+            ])));
+        }
+    }
+    Ok(JsonValue::Object(BTreeMap::from([(
+        "rows".into(),
+        JsonValue::Array(rows),
+    )])))
 }

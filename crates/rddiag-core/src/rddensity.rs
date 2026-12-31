@@ -3,9 +3,7 @@
 
 use crate::error::RddiagError;
 use crate::linalg::{gauss_legendre_01, invert_matrix, solve_wls, Kernel};
-use crate::stats::{
-    argsort, binom_test_two_sided, mean, norm_cdf, quantile, validate_finite, variance,
-};
+use crate::stats::{argsort, binom_test_two_sided, norm_cdf, quantile, validate_finite, variance};
 
 /// Model restriction mode for `rddensity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,20 +39,23 @@ impl FitSelect {
 /// Variance estimation method for `rddensity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VceMethod {
-    /// Exact O(n) Hájek / leave-one-out jackknife variance estimator.
+    /// Linearized influence-function jackknife.
     Jackknife,
+    /// Exact delete-one jackknife, holding both bandwidths fixed.
+    LeaveOneOut,
     /// Asymptotic plug-in variance estimator using kernel constants.
     Plugin,
 }
 
 impl VceMethod {
-    /// Parses `jackknife` or `plugin`.
+    /// Parses `jackknife`, `loo` or `plugin`.
     pub fn parse(s: &str) -> Result<Self, RddiagError> {
         match s.trim().to_ascii_lowercase().as_str() {
             "jackknife" | "jk" => Ok(Self::Jackknife),
+            "loo" => Ok(Self::LeaveOneOut),
             "plugin" | "plug-in" => Ok(Self::Plugin),
             other => Err(RddiagError::InvalidInput(format!(
-                "unknown vce '{other}', expected jackknife or plugin"
+                "unknown vce '{other}', expected jackknife, loo or plugin"
             ))),
         }
     }
@@ -64,6 +65,7 @@ impl VceMethod {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Jackknife => "jackknife",
+            Self::LeaveOneOut => "loo",
             Self::Plugin => "plugin",
         }
     }
@@ -216,7 +218,7 @@ pub struct RdDensityResult {
 /// `var_const = e_1^T Gamma_p^{-1} Omega_p Gamma_p^{-1} e_1` where `Omega_{ab} = \int_0^1 \int_0^1 min(u,v) u^a v^b K(u) K(v) du dv`.
 /// `bias_const = e_1^T Gamma_p^{-1} B_p` where `B_a = \int_0^1 u^{p+1+a} K(u) du`.
 pub fn cjm_kernel_constants(p: usize, kernel: Kernel) -> Result<(f64, f64), RddiagError> {
-    if p == 0 {
+    if p == 0 || p > 10 {
         return Err(RddiagError::InvalidInput(
             "rddensity requires polynomial order p >= 1".into(),
         ));
@@ -291,6 +293,7 @@ pub fn cjm_kernel_constants(p: usize, kernel: Kernel) -> Result<(f64, f64), Rddi
 }
 
 struct SortedData {
+    delete_one: bool,
     x_sorted: Vec<f64>,
     edf: Vec<f64>,
     mult: Vec<f64>,
@@ -331,6 +334,7 @@ fn prepare_sorted_edf(
             .collect();
         let mult = vec![1.0; n_total];
         return Ok(SortedData {
+            delete_one: false,
             x_sorted: xs,
             edf,
             mult,
@@ -360,6 +364,7 @@ fn prepare_sorted_edf(
     }
 
     Ok(SortedData {
+        delete_one: false,
         x_sorted: x_u,
         edf: edf_u,
         mult: mult_u,
@@ -367,6 +372,48 @@ fn prepare_sorted_edf(
         n_left,
         n_right,
     })
+}
+
+impl SortedData {
+    // Deleting j shifts the EDF numerator by -1 on the entire suffix.
+    // Apply the suffix shift first, then remove one weighted observation
+    // by Sherman-Morrison. Tied observations share one suffix and one row.
+    fn adjust_deletions(
+        &self,
+        design: &[f64],
+        weights: &[f64],
+        indices: &[usize],
+        bread: &[f64],
+        resid: &mut [f64],
+    ) -> Result<(), RddiagError> {
+        if !self.delete_one {
+            return Ok(());
+        }
+        let k = design.len() / indices.len();
+        let n = self.n_total as f64;
+        let mut suffix = vec![0.0; k];
+        for i in (0..indices.len()).rev() {
+            let row = &design[i * k..(i + 1) * k];
+            for (v, &z) in suffix.iter_mut().zip(row) {
+                *v += weights[i] * z;
+            }
+            let mut leverage = 0.0;
+            let mut shift = 0.0;
+            for (j, r) in bread.chunks_exact(k).enumerate() {
+                let v = r.iter().zip(row).map(|(a, b)| a * b).sum::<f64>();
+                leverage += v * row[j];
+                shift += v * suffix[j];
+            }
+            let remaining = 1.0 - leverage * weights[i] / self.mult[indices[i]];
+            if remaining <= 1e-12 {
+                return Err(RddiagError::SingularMatrix(
+                    "delete-one density fit loses rank".into(),
+                ));
+            }
+            resid[i] = (resid[i] + (shift - 1.0) / n) / remaining;
+        }
+        Ok(())
+    }
 }
 
 struct SideEdfFit {
@@ -440,7 +487,8 @@ fn fit_edf_side(
             up *= act_u[i];
         }
     }
-    let (beta_scaled, inv, resid) = solve_wls(&design, &act_y, &act_w, n_act, k)?;
+    let (beta_scaled, inv, mut resid) = solve_wls(&design, &act_y, &act_w, n_act, k)?;
+    data.adjust_deletions(&design, &act_w, &act_pos, &inv, &mut resid)?;
 
     let mut beta = vec![0.0; k];
     let mut h_pow = 1.0;
@@ -450,7 +498,7 @@ fn fit_edf_side(
     }
     let f_hat = beta[1];
 
-    // Exact O(m) U-statistic / jackknife influence vector over all m unique points
+    // Jackknife contributions over all m unique points
     // Note: alpha_i = (e_1^T / h) inv x_i (K(u_i)/h) * mult_i
     let mut alpha = vec![0.0; m];
     let mut resid_term = vec![0.0; m];
@@ -504,6 +552,7 @@ fn fit_edf_side(
     })
 }
 
+#[derive(Clone)]
 struct RestrictedEdfFit {
     f_left: f64,
     f_right: f64,
@@ -589,7 +638,8 @@ fn fit_edf_restricted(
         }
     }
 
-    let (beta_scaled, inv, resid) = solve_wls(&design, &act_y, &act_w, n_act, k)?;
+    let (beta_scaled, inv, mut resid) = solve_wls(&design, &act_y, &act_w, n_act, k)?;
+    data.adjust_deletions(&design, &act_w, &act_pos, &inv, &mut resid)?;
     let f_left = beta_scaled[1] / h_avg;
     let f_right = beta_scaled[2] / h_avg;
     let diff = f_right - f_left;
@@ -684,6 +734,19 @@ pub fn select_rddensity_bandwidth(
     x: &[f64],
     cfg: &RdDensityConfig,
 ) -> Result<(f64, f64), RddiagError> {
+    if cfg.p == 0
+        || cfg.p > 9
+        || !cfg.cutoff.is_finite()
+        || !(0.0..=1.0).contains(&cfg.binomial_prob)
+        || cfg
+            .binomial_windows
+            .iter()
+            .any(|w| !w.is_finite() || *w <= 0.0)
+    {
+        return Err(RddiagError::InvalidInput(
+            "invalid density order, cutoff or binomial check parameters".into(),
+        ));
+    }
     let data = prepare_sorted_edf(x, cfg.cutoff, cfg.mass_points)?;
     let nf = data.n_total as f64;
     let p = cfg.p;
@@ -794,12 +857,26 @@ pub fn select_rddensity_bandwidth(
 
 /// Runs the Cattaneo, Jansson & Ma (2020, *JASA*) local-polynomial density manipulation test.
 pub fn rddensity(x: &[f64], cfg: &RdDensityConfig) -> Result<RdDensityResult, RddiagError> {
-    if cfg.p == 0 || cfg.q < cfg.p {
+    if cfg.p == 0 || cfg.q < cfg.p || cfg.q > 10 {
         return Err(RddiagError::InvalidInput(
-            "rddensity requires p >= 1 and q >= p".into(),
+            "rddensity requires 1 <= p <= q <= 10 and p <= 9".into(),
         ));
     }
-    let data = prepare_sorted_edf(x, cfg.cutoff, cfg.mass_points)?;
+    if cfg.p == 0
+        || cfg.p > 9
+        || !cfg.cutoff.is_finite()
+        || !(0.0..=1.0).contains(&cfg.binomial_prob)
+        || cfg
+            .binomial_windows
+            .iter()
+            .any(|w| !w.is_finite() || *w <= 0.0)
+    {
+        return Err(RddiagError::InvalidInput(
+            "invalid density order, cutoff or binomial check parameters".into(),
+        ));
+    }
+    let mut data = prepare_sorted_edf(x, cfg.cutoff, cfg.mass_points)?;
+    data.delete_one = cfg.vce == VceMethod::LeaveOneOut;
     let (auto_hl, auto_hr) = if cfg.h_left.is_some() && cfg.h_right.is_some() {
         (1.0, 1.0)
     } else {
@@ -837,7 +914,7 @@ pub fn rddensity(x: &[f64], cfg: &RdDensityConfig) -> Result<RdDensityResult, Rd
             };
 
             let (se_l, se_r) = match cfg.vce {
-                VceMethod::Jackknife => (fit_lp.se_jk, fit_rp.se_jk),
+                VceMethod::Jackknife | VceMethod::LeaveOneOut => (fit_lp.se_jk, fit_rp.se_jk),
                 VceMethod::Plugin => (fit_lp.se_plugin, fit_rp.se_plugin),
             };
 
@@ -847,7 +924,7 @@ pub fn rddensity(x: &[f64], cfg: &RdDensityConfig) -> Result<RdDensityResult, Rd
             };
             let diff_q = fr_q.f_hat - fl_q.f_hat;
             let se_diff_q = match cfg.vce {
-                VceMethod::Jackknife => {
+                VceMethod::Jackknife | VceMethod::LeaveOneOut => {
                     let mut psi_d = vec![0.0; m];
                     let mut mean_d = 0.0;
                     for (j, d_item) in psi_d.iter_mut().enumerate().take(m) {
@@ -879,12 +956,14 @@ pub fn rddensity(x: &[f64], cfg: &RdDensityConfig) -> Result<RdDensityResult, Rd
         FitSelect::Restricted => {
             let res_p = fit_edf_restricted(&data, cfg.cutoff, h_left, h_right, cfg.p, cfg.kernel)?;
             let res_q = if cfg.q == cfg.p {
-                fit_edf_restricted(&data, cfg.cutoff, h_left, h_right, cfg.p, cfg.kernel)?
+                res_p.clone()
             } else {
                 fit_edf_restricted(&data, cfg.cutoff, h_left, h_right, cfg.q, cfg.kernel)?
             };
             let (se_l, se_r, se_d) = match cfg.vce {
-                VceMethod::Jackknife => (res_p.se_left_jk, res_p.se_right_jk, res_q.se_diff_jk),
+                VceMethod::Jackknife | VceMethod::LeaveOneOut => {
+                    (res_p.se_left_jk, res_p.se_right_jk, res_q.se_diff_jk)
+                }
                 VceMethod::Plugin => (res_p.se_left_pi, res_p.se_right_pi, res_q.se_diff_pi),
             };
             (
@@ -900,12 +979,13 @@ pub fn rddensity(x: &[f64], cfg: &RdDensityConfig) -> Result<RdDensityResult, Rd
         }
     };
 
-    let t_stat = if se_diff_q > 0.0 {
-        diff_q / se_diff_q
-    } else {
-        0.0
-    };
-    let p_value = 2.0 * (1.0 - norm_cdf(t_stat.abs()));
+    if !se_diff_q.is_finite() || se_diff_q <= 0.0 {
+        return Err(RddiagError::ConvergenceFailure(
+            "density difference has no estimable variance".into(),
+        ));
+    }
+    let t_stat = diff_q / se_diff_q;
+    let p_value = 2.0 * norm_cdf(-t_stat.abs());
 
     // Binomial local-randomization checks across user windows or default narrow windows
     let windows = if cfg.binomial_windows.is_empty() {
@@ -1018,10 +1098,7 @@ pub fn mccrary_test(x: &[f64], cfg: &McCraryConfig) -> Result<McCraryResult, Rdd
     }
     let sd = variance(x).sqrt().max(1e-8);
     let nf = n as f64;
-    let binwidth = cfg
-        .binwidth
-        .unwrap_or_else(|| 2.0 * sd * nf.powf(-0.5))
-        .max(1e-8);
+    let binwidth = cfg.binwidth.unwrap_or_else(|| 2.0 * sd * nf.powf(-0.5));
 
     let min_x = x.iter().copied().fold(f64::INFINITY, f64::min);
     let max_x = x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -1031,6 +1108,14 @@ pub fn mccrary_test(x: &[f64], cfg: &McCraryConfig) -> Result<McCraryResult, Rdd
         ));
     }
 
+    if !cfg.cutoff.is_finite()
+        || cfg.binwidth.is_some_and(|w| w <= 0.0 || !w.is_finite())
+        || (max_x - min_x) / binwidth > 2_000_000.0
+    {
+        return Err(RddiagError::InvalidInput(
+            "invalid cutoff or binwidth, or more than two million histogram bins".into(),
+        ));
+    }
     let n_bins_l = (((cfg.cutoff - min_x) / binwidth).ceil() as usize).max(2);
     let n_bins_r = (((max_x - cfg.cutoff) / binwidth).ceil() as usize + 1).max(2);
     let mut counts_l = vec![0usize; n_bins_l];
@@ -1038,7 +1123,9 @@ pub fn mccrary_test(x: &[f64], cfg: &McCraryConfig) -> Result<McCraryResult, Rdd
 
     for &xi in x {
         if xi < cfg.cutoff {
-            let j = (((cfg.cutoff - xi) / binwidth).floor() as usize).min(n_bins_l - 1);
+            let j = (((cfg.cutoff - xi) / binwidth).ceil() as usize)
+                .saturating_sub(1)
+                .min(n_bins_l - 1);
             counts_l[j] += 1;
         } else {
             let j = (((xi - cfg.cutoff) / binwidth).floor() as usize).min(n_bins_r - 1);
@@ -1146,10 +1233,7 @@ pub fn mccrary_test(x: &[f64], cfg: &McCraryConfig) -> Result<McCraryResult, Rdd
     // 24 / (5 * N * h) * (1 / f_+ + 1 / f_-)
     let se = ((24.0 / (5.0 * nf * bandwidth)) * (1.0 / f_left + 1.0 / f_right)).sqrt();
     let z_stat = if se > 0.0 { theta / se } else { 0.0 };
-    let p_value = 2.0 * (1.0 - norm_cdf(z_stat.abs()));
-
-    // Suppress unused mean warning if not called elsewhere
-    let _ = mean(&[0.0]);
+    let p_value = 2.0 * norm_cdf(-z_stat.abs());
 
     Ok(McCraryResult {
         cutoff: cfg.cutoff,
