@@ -1,0 +1,10 @@
+[package]
+name = "rddiag-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure std Rust core library for rddensity, McCrary, rdpower/rdsampsi, rdlocrand, and rdmulti"
+
+[dependencies]

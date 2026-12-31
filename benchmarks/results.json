@@ -1,0 +1,28 @@
+{
+  "repo": "rddiag-rs",
+  "crate": "rddiag",
+  "domain": "econometrics",
+  "measured_at_utc": "2026-12-31T01:09:06Z",
+  "primary_host": "m5",
+  "engines": {
+    "rust_m5": {
+      "median_ms": 53.871,
+      "scale_ms_median": 53.871,
+      "peak_rss_mib": 19.219,
+      "n_obs": 20000
+    },
+    "python_m5": {
+      "median_ms": 514.43,
+      "scale_ms_median": 514.43,
+      "peak_rss_mib": 127.438,
+      "n_obs": 20000
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 9.55
+  },
+  "parity": {
+    "max_abs_diff": 7.762679388179095e-13,
+    "max_rel_diff": 3.323391707658737e-13
+  }
+}
